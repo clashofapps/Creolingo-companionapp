@@ -1,9 +1,25 @@
 import { ChangeEvent, useRef, useState } from 'react';
-import { Copy, Download, Home, RotateCcw, Upload, X } from 'lucide-react';
-import { GameState } from '../types';
+import {
+  Cloud,
+  Copy,
+  Download,
+  Home,
+  Link2,
+  Loader2,
+  RotateCcw,
+  Upload,
+  X,
+} from 'lucide-react';
+import { GameState, SyncStatus } from '../types';
 
 interface DataModalProps {
   game: GameState;
+  cloudEnabled: boolean;
+  syncStatus: SyncStatus;
+  isPromoting: boolean;
+  onCopyRoomCode: () => void;
+  onCopyRoomLink: () => void;
+  onPromoteToCloud: () => void;
   onExportJson: () => void;
   onCopyText: () => void;
   onImportJson: (file: File) => void;
@@ -14,6 +30,12 @@ interface DataModalProps {
 
 export function DataModal({
   game,
+  cloudEnabled,
+  syncStatus,
+  isPromoting,
+  onCopyRoomCode,
+  onCopyRoomLink,
+  onPromoteToCloud,
   onExportJson,
   onCopyText,
   onImportJson,
@@ -45,7 +67,7 @@ export function DataModal({
       <div className="modal">
         <div className="modal-header">
           <h2 id="data-modal-title" className="modal-title">
-            Dizionario e partita
+            {game.roomCode ? 'Stanza e salvataggio' : 'Dizionario e partita'}
           </h2>
           <button
             type="button"
@@ -58,9 +80,84 @@ export function DataModal({
         </div>
 
         <div className="modal-body">
-          <p style={{ margin: 0, fontSize: '0.88rem', color: 'var(--ink-muted)' }}>
-            La partita di <strong>{game.tribeName}</strong> ({game.words.length}{' '}
-            {game.words.length === 1 ? 'parola' : 'parole'}) viene salvata automaticamente su questo dispositivo.
+          {game.roomCode ? (
+            <div className="room-share-box">
+              <div className="room-share-top">
+                <div>
+                  <span className="room-share-eyebrow">Codice stanza condivisa</span>
+                  <div className="room-share-code">{game.roomCode}</div>
+                </div>
+                <span className={`sync-pill sync-pill-${syncStatus}`}>
+                  <span className="sync-dot" />
+                  {syncStatus === 'live'
+                    ? 'In tempo reale'
+                    : syncStatus === 'syncing'
+                    ? 'Sincronizzo...'
+                    : syncStatus === 'connecting'
+                    ? 'Connessione...'
+                    : 'Riconnessione'}
+                </span>
+              </div>
+              <p className="room-share-desc">
+                Condividi il link o il codice con gli altri giocatori: ogni nuova parola apparirà subito su tutti i telefoni.
+              </p>
+              <div className="room-share-actions">
+                <button
+                  type="button"
+                  className="btn btn-sage btn-sm"
+                  onClick={onCopyRoomLink}
+                >
+                  <Link2 size={15} />
+                  Copia link stanza
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={onCopyRoomCode}
+                >
+                  <Copy size={15} />
+                  Copia codice
+                </button>
+              </div>
+            </div>
+          ) : (
+            cloudEnabled && (
+              <div className="room-share-box room-share-local">
+                <div className="room-share-top">
+                  <div>
+                    <span className="room-share-eyebrow">Partita locale</span>
+                    <p className="room-share-desc" style={{ marginTop: 4 }}>
+                      Questa partita è salvata solo su questo dispositivo. Puoi caricarla su Supabase per condividerla al volo con gli amici.
+                    </p>
+                  </div>
+                </div>
+                <div className="room-share-actions">
+                  <button
+                    type="button"
+                    className="btn btn-sage btn-sm"
+                    onClick={onPromoteToCloud}
+                    disabled={isPromoting}
+                  >
+                    {isPromoting ? (
+                      <>
+                        <Loader2 size={15} className="spin" />
+                        Creazione stanza...
+                      </>
+                    ) : (
+                      <>
+                        <Cloud size={15} />
+                        Condividi online
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )
+          )}
+
+          <p style={{ margin: 0, fontSize: '0.86rem', color: 'var(--ink-muted)' }}>
+            Tribù <strong>{game.tribeName}</strong> · {game.words.length}{' '}
+            {game.words.length === 1 ? 'parola' : 'parole'} · copia locale sempre salvata sul dispositivo.
           </p>
 
           <div className="action-list">
@@ -78,7 +175,7 @@ export function DataModal({
             <div className="action-row">
               <div className="action-row-info">
                 <span className="action-row-title">Esporta backup (.json)</span>
-                <span className="action-row-desc">Salva o invia la lingua agli amici</span>
+                <span className="action-row-desc">Salva o archivia la lingua in un file</span>
               </div>
               <button type="button" className="btn btn-secondary btn-sm" onClick={onExportJson}>
                 <Download size={15} />
@@ -89,7 +186,7 @@ export function DataModal({
             <div className="action-row">
               <div className="action-row-info">
                 <span className="action-row-title">Importa partita (.json)</span>
-                <span className="action-row-desc">Sostituisce la partita corrente</span>
+                <span className="action-row-desc">Apre un backup in modalità locale</span>
               </div>
               <input
                 ref={fileInputRef}
@@ -111,7 +208,7 @@ export function DataModal({
             <div className="action-row">
               <div className="action-row-info">
                 <span className="action-row-title">Schermata iniziale</span>
-                <span className="action-row-desc">La partita resta salvata e riprendibile</span>
+                <span className="action-row-desc">Cambia o crea un’altra stanza</span>
               </div>
               <button type="button" className="btn btn-secondary btn-sm" onClick={onGoHome}>
                 <Home size={15} />
@@ -122,10 +219,12 @@ export function DataModal({
             <div className="action-row" style={{ borderColor: 'rgba(180, 54, 46, 0.25)' }}>
               <div className="action-row-info">
                 <span className="action-row-title" style={{ color: 'var(--danger)' }}>
-                  Elimina partita corrente
+                  {game.roomCode ? 'Lascia questa stanza' : 'Elimina partita locale'}
                 </span>
                 <span className="action-row-desc">
-                  Cancella tutte le parole salvate in locale
+                  {game.roomCode
+                    ? 'Rimuove la copia da questo dispositivo (resta sul cloud)'
+                    : 'Cancella tutte le parole salvate in locale'}
                 </span>
               </div>
               {confirmReset ? (
@@ -152,7 +251,7 @@ export function DataModal({
                   onClick={() => setConfirmReset(true)}
                 >
                   <RotateCcw size={15} />
-                  Azzera
+                  {game.roomCode ? 'Esci' : 'Azzera'}
                 </button>
               )}
             </div>

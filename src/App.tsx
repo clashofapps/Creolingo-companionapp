@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Plus, Search, Star, X } from 'lucide-react';
-import { CATEGORY_META, getMaxGeneration } from './constants';
+import { getMaxGeneration, CATEGORY_META } from './constants';
 import { DataModal } from './components/DataModal';
 import { GameHeader } from './components/GameHeader';
 import { GenZeroBanner } from './components/GenZeroBanner';
@@ -10,12 +10,35 @@ import { WordDetailModal } from './components/WordDetailModal';
 import { WordModal } from './components/WordModal';
 import {
   exportGameAsJson,
+  forgetRecentRoom,
   formatDictionaryAsText,
+  loadRecentRooms,
   loadSavedGame,
+  rememberRecentRoom,
   sanitizeGameState,
   saveGame,
 } from './storage';
-import { GameMode, GameState, SortMode, WordCategory, WordEntry } from './types';
+import {
+  buildRoomShareUrl,
+  createCloudGame,
+  deleteCloudWord,
+  fetchCloudGameByCode,
+  getRoomCodeFromUrl,
+  isSupabaseConfigured,
+  setRoomCodeInUrl,
+  subscribeToCloudGame,
+  updateCloudGameGeneration,
+  upsertCloudWord,
+} from './supabase';
+import {
+  GameMode,
+  GameState,
+  SavedRoomSummary,
+  SortMode,
+  SyncStatus,
+  WordCategory,
+  WordEntry,
+} from './types';
 import {
   createId,
   createNewGame,
@@ -25,9 +48,23 @@ import {
 
 type Screen = 'start' | 'game';
 
+function mergeWord(words: WordEntry[], incoming: WordEntry): WordEntry[] {
+  const idx = words.findIndex((w) => w.id === incoming.id);
+  if (idx === -1) return [...words, incoming];
+  const next = [...words];
+  next[idx] = incoming;
+  return next;
+}
+
 export default function App() {
   const [game, setGame] = useState<GameState | null>(() => loadSavedGame());
+  const [recentRooms, setRecentRooms] = useState<SavedRoomSummary[]>(() =>
+    loadRecentRooms()
+  );
   const [screen, setScreen] = useState<Screen>('start');
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('offline');
+  const [isCloudBusy, setIsCloudBusy] = useState(false);
+  const [joinError, setJoinError] = useState('');
 
   const [search, setSearch] = useState('');
   const [sortMode, setSortMode] = useState<SortMode>('pronunciation');
@@ -45,17 +82,37 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const pendingWritesRef = useRef(0);
+  const autoJoinAttemptedRef = useRef(false);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
     if (toastTimerRef.current) {
       window.clearTimeout(toastTimerRef.current);
     }
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 2600);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
   }, []);
 
+  const beginSync = useCallback(() => {
+    pendingWritesRef.current += 1;
+    setSyncStatus('syncing');
+  }, []);
+
+  const endSync = useCallback((failed = false) => {
+    pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
+    if (failed) {
+      setSyncStatus('error');
+    } else if (pendingWritesRef.current === 0) {
+      setSyncStatus('live');
+    }
+  }, []);
+
+  // Keep localStorage cache & recent rooms updated
   useEffect(() => {
     saveGame(game);
+    if (game?.roomCode) {
+      setRecentRooms(rememberRecentRoom(game));
+    }
   }, [game]);
 
   useEffect(() => {
@@ -63,6 +120,112 @@ export default function App() {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
   }, []);
+
+  // Sync URL query param (?room=XXXXXX) with active screen
+  useEffect(() => {
+    if (screen === 'game' && game?.roomCode) {
+      setRoomCodeInUrl(game.roomCode);
+    } else if (screen === 'start') {
+      setRoomCodeInUrl(null);
+    }
+  }, [screen, game?.roomCode]);
+
+  const joinCloudRoom = useCallback(
+    async (roomCode: string, silentIfMissing = false) => {
+      if (!isSupabaseConfigured) return;
+      setIsCloudBusy(true);
+      setJoinError('');
+      try {
+        const loaded = await fetchCloudGameByCode(roomCode);
+        if (!loaded) {
+          const msg = `Nessuna stanza trovata con codice ${roomCode}.`;
+          setJoinError(msg);
+          if (silentIfMissing) {
+            setRoomCodeInUrl(null);
+          }
+          showToast(msg);
+          return;
+        }
+        setGame(loaded);
+        setSearch('');
+        setGenFilter('all');
+        setSortMode('pronunciation');
+        setScreen('game');
+        showToast(`Entrato nella stanza ${loaded.roomCode}`);
+      } catch {
+        const msg = 'Impossibile connettersi al cloud. Riprova tra poco.';
+        setJoinError(msg);
+        showToast(msg);
+      } finally {
+        setIsCloudBusy(false);
+      }
+    },
+    [showToast]
+  );
+
+  // Auto-join room from shared URL (?room=XXXXXX)
+  useEffect(() => {
+    if (autoJoinAttemptedRef.current || !isSupabaseConfigured) return;
+    autoJoinAttemptedRef.current = true;
+    const urlRoomCode = getRoomCodeFromUrl();
+    if (urlRoomCode) {
+      void joinCloudRoom(urlRoomCode, true);
+    }
+  }, [joinCloudRoom]);
+
+  // Real-time Supabase subscription when inside a cloud room
+  const activeCloudGameId = screen === 'game' && game?.roomCode ? game.id : null;
+
+  useEffect(() => {
+    if (!activeCloudGameId || !isSupabaseConfigured) {
+      setSyncStatus('offline');
+      return;
+    }
+
+    const unsubscribe = subscribeToCloudGame(activeCloudGameId, {
+      onGameUpdate: (patch) => {
+        setGame((prev) => {
+          if (!prev || prev.id !== activeCloudGameId) return prev;
+          return {
+            ...prev,
+            tribeName: patch.tribeName,
+            mode: patch.mode,
+            currentGeneration: patch.currentGeneration,
+            updatedAt: patch.updatedAt,
+          };
+        });
+      },
+      onWordUpsert: (incoming) => {
+        setGame((prev) => {
+          if (!prev || prev.id !== activeCloudGameId) return prev;
+          return {
+            ...prev,
+            words: mergeWord(prev.words, incoming),
+            updatedAt: Math.max(prev.updatedAt, incoming.updatedAt),
+          };
+        });
+        setDetailWord((prev) => (prev && prev.id === incoming.id ? incoming : prev));
+      },
+      onWordDelete: (wordId) => {
+        setGame((prev) => {
+          if (!prev || prev.id !== activeCloudGameId) return prev;
+          return {
+            ...prev,
+            words: prev.words.filter((w) => w.id !== wordId),
+            updatedAt: Date.now(),
+          };
+        });
+        setDetailWord((prev) => (prev && prev.id === wordId ? null : prev));
+      },
+      onStatusChange: (status) => {
+        if (pendingWritesRef.current === 0 || status === 'error') {
+          setSyncStatus(status);
+        }
+      },
+    });
+
+    return unsubscribe;
+  }, [activeCloudGameId]);
 
   const anyModalOpen =
     wordModalState.open || Boolean(detailWord) || dataModalOpen || helpModalOpen;
@@ -100,31 +263,78 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [screen, anyModalOpen]);
 
-  const handleStartNew = (tribeName: string, mode: GameMode) => {
-    const next = createNewGame(tribeName, mode);
-    setGame(next);
+  const handleStartNew = async (tribeName: string, mode: GameMode) => {
+    const draft = createNewGame(tribeName, mode);
+    if (isSupabaseConfigured) {
+      setIsCloudBusy(true);
+      try {
+        const cloudGame = await createCloudGame(draft.tribeName, draft.mode);
+        setGame(cloudGame);
+        setSearch('');
+        setGenFilter('all');
+        setSortMode('pronunciation');
+        setScreen('game');
+        showToast(`Stanza creata: ${cloudGame.roomCode}`);
+        return;
+      } catch {
+        showToast('Cloud non raggiungibile: partita avviata in locale');
+      } finally {
+        setIsCloudBusy(false);
+      }
+    }
+
+    setGame(draft);
     setSearch('');
     setGenFilter('all');
     setSortMode('pronunciation');
     setScreen('game');
-    showToast(`Partita iniziata: ${next.tribeName}`);
+    showToast(`Partita iniziata: ${draft.tribeName}`);
   };
 
   const handleResume = () => {
     if (!game) return;
     setScreen('game');
+    if (game.roomCode && isSupabaseConfigured) {
+      // Refresh latest cloud words silently in background
+      void fetchCloudGameByCode(game.roomCode)
+        .then((latest) => {
+          if (latest) setGame(latest);
+        })
+        .catch(() => {
+          setSyncStatus('error');
+        });
+    }
   };
 
-  const handleChangeGeneration = (nextGen: number) => {
+  const handleForgetRecent = (roomCode: string) => {
+    setRecentRooms(forgetRecentRoom(roomCode));
+  };
+
+  const handleChangeGeneration = async (nextGen: number) => {
     if (!game) return;
     const maxGen = getMaxGeneration(game.mode);
     const clamped = Math.max(0, Math.min(maxGen, nextGen));
+    const prevGen = game.currentGeneration;
     setGame({
       ...game,
       currentGeneration: clamped,
       updatedAt: Date.now(),
     });
     showToast(`Passati alla Generazione ${clamped}`);
+
+    if (game.roomCode && isSupabaseConfigured) {
+      beginSync();
+      try {
+        await updateCloudGameGeneration(game.id, clamped);
+        endSync(false);
+      } catch {
+        endSync(true);
+        setGame((prev) =>
+          prev && prev.id === game.id ? { ...prev, currentGeneration: prevGen } : prev
+        );
+        showToast('Errore di sincronizzazione: generazione non salvata');
+      }
+    }
   };
 
   const handleSaveWord = (
@@ -141,14 +351,38 @@ export default function App() {
     if (!game) return;
     const now = Date.now();
     const editing = wordModalState.editingWord;
+    const cloudGameId = game.roomCode && isSupabaseConfigured ? game.id : null;
 
     if (editing) {
-      const updatedWords = game.words.map((w) =>
-        w.id === editing.id ? { ...w, ...data, updatedAt: now } : w
-      );
-      setGame({ ...game, words: updatedWords, updatedAt: now });
+      const updatedWord: WordEntry = { ...editing, ...data, updatedAt: now };
+      const prevWords = game.words;
+      setGame({
+        ...game,
+        words: prevWords.map((w) => (w.id === editing.id ? updatedWord : w)),
+        updatedAt: now,
+      });
       setWordModalState({ open: false });
       showToast(`Aggiornata «${data.pronunciation}»`);
+
+      if (cloudGameId) {
+        beginSync();
+        void upsertCloudWord(cloudGameId, updatedWord)
+          .then((saved) => {
+            setGame((prev) =>
+              prev && prev.id === cloudGameId
+                ? { ...prev, words: mergeWord(prev.words, saved) }
+                : prev
+            );
+            endSync(false);
+          })
+          .catch(() => {
+            endSync(true);
+            setGame((prev) =>
+              prev && prev.id === cloudGameId ? { ...prev, words: prevWords } : prev
+            );
+            showToast('Errore nel salvataggio cloud: modifica annullata');
+          });
+      }
       return;
     }
 
@@ -159,29 +393,115 @@ export default function App() {
       updatedAt: now,
     };
 
-    setGame({
-      ...game,
-      words: [...game.words, newWord],
-      updatedAt: now,
-    });
+    setGame((prev) =>
+      prev
+        ? {
+            ...prev,
+            words: [...prev.words, newWord],
+            updatedAt: now,
+          }
+        : prev
+    );
     showToast(`Aggiunta «${data.pronunciation}»`);
 
     if (!keepOpen) {
       setWordModalState({ open: false });
+    }
+
+    if (cloudGameId) {
+      beginSync();
+      void upsertCloudWord(cloudGameId, newWord)
+        .then((saved) => {
+          setGame((prev) =>
+            prev && prev.id === cloudGameId
+              ? { ...prev, words: mergeWord(prev.words, saved) }
+              : prev
+          );
+          endSync(false);
+        })
+        .catch(() => {
+          endSync(true);
+          setGame((prev) =>
+            prev && prev.id === cloudGameId
+              ? { ...prev, words: prev.words.filter((w) => w.id !== newWord.id) }
+              : prev
+          );
+          showToast('Errore nel salvataggio cloud: parola non sincronizzata');
+        });
     }
   };
 
   const handleDeleteWord = (wordId: string) => {
     if (!game) return;
     const target = game.words.find((w) => w.id === wordId);
-    setGame({
-      ...game,
-      words: game.words.filter((w) => w.id !== wordId),
-      updatedAt: Date.now(),
-    });
+    const cloudGameId = game.roomCode && isSupabaseConfigured ? game.id : null;
+
+    setGame((prev) =>
+      prev
+        ? {
+            ...prev,
+            words: prev.words.filter((w) => w.id !== wordId),
+            updatedAt: Date.now(),
+          }
+        : prev
+    );
     setDetailWord(null);
     if (target) {
       showToast(`Eliminata «${target.pronunciation}»`);
+    }
+
+    if (cloudGameId && target) {
+      beginSync();
+      void deleteCloudWord(wordId)
+        .then(() => endSync(false))
+        .catch(() => {
+          endSync(true);
+          setGame((prev) =>
+            prev && prev.id === cloudGameId
+              ? { ...prev, words: mergeWord(prev.words, target) }
+              : prev
+          );
+          showToast('Errore cloud: parola ripristinata');
+        });
+    }
+  };
+
+  const handlePromoteToCloud = async () => {
+    if (!game || game.roomCode || !isSupabaseConfigured) return;
+    setIsCloudBusy(true);
+    try {
+      const cloudGame = await createCloudGame(
+        game.tribeName,
+        game.mode,
+        game.words,
+        game.currentGeneration
+      );
+      setGame(cloudGame);
+      showToast(`Stanza creata: ${cloudGame.roomCode}`);
+    } catch {
+      showToast('Impossibile caricare la partita sul cloud');
+    } finally {
+      setIsCloudBusy(false);
+    }
+  };
+
+  const handleCopyRoomCode = async () => {
+    if (!game?.roomCode) return;
+    try {
+      await navigator.clipboard.writeText(game.roomCode);
+      showToast(`Codice ${game.roomCode} copiato`);
+    } catch {
+      showToast('Impossibile copiare automaticamente');
+    }
+  };
+
+  const handleCopyRoomLink = async () => {
+    if (!game?.roomCode) return;
+    try {
+      await navigator.clipboard.writeText(buildRoomShareUrl(game.roomCode));
+      showToast('Link stanza copiato negli appunti');
+    } catch {
+      showToast('Impossibile copiare automaticamente');
     }
   };
 
@@ -210,7 +530,8 @@ export default function App() {
         showToast('File JSON non valido');
         return;
       }
-      setGame(parsed);
+      // Import as local game so user explicitly chooses if they want to create a new shared room
+      setGame({ ...parsed, roomCode: undefined });
       setSearch('');
       setGenFilter('all');
       setDataModalOpen(false);
@@ -227,7 +548,7 @@ export default function App() {
     setSearch('');
     setGenFilter('all');
     setScreen('start');
-    showToast('Partita eliminata');
+    showToast(game?.roomCode ? 'Sei uscito dalla stanza' : 'Partita eliminata');
   };
 
   const filteredWords = useMemo(() => {
@@ -264,8 +585,15 @@ export default function App() {
       <>
         <StartScreen
           savedGame={game}
+          recentRooms={recentRooms}
+          cloudEnabled={isSupabaseConfigured}
+          isBusy={isCloudBusy}
+          joinError={joinError}
           onStartNew={handleStartNew}
+          onJoinRoom={(code) => void joinCloudRoom(code)}
+          onClearJoinError={() => setJoinError('')}
           onResume={handleResume}
+          onForgetRecent={handleForgetRecent}
           onImportJson={handleImportJson}
         />
         {toast && (
@@ -282,7 +610,8 @@ export default function App() {
     <div className="game-shell">
       <GameHeader
         game={game}
-        onChangeGeneration={handleChangeGeneration}
+        syncStatus={syncStatus}
+        onChangeGeneration={(g) => void handleChangeGeneration(g)}
         onOpenAdd={() => setWordModalState({ open: true })}
         onOpenData={() => setDataModalOpen(true)}
         onOpenHelp={() => setHelpModalOpen(true)}
@@ -296,7 +625,7 @@ export default function App() {
             onQuickAddMeaning={(meaning) =>
               setWordModalState({ open: true, initialMeaning: meaning })
             }
-            onAdvanceGeneration={() => handleChangeGeneration(1)}
+            onAdvanceGeneration={() => void handleChangeGeneration(1)}
           />
         )}
 
@@ -433,9 +762,7 @@ export default function App() {
                   <div className="word-group-header">
                     <span className="word-group-badge">{group.label}</span>
                     <div className="word-group-line" />
-                    <span className="word-group-count">
-                      {group.words.length}
-                    </span>
+                    <span className="word-group-count">{group.words.length}</span>
                   </div>
                 )}
 
@@ -514,8 +841,14 @@ export default function App() {
       {dataModalOpen && (
         <DataModal
           game={game}
+          cloudEnabled={isSupabaseConfigured}
+          syncStatus={syncStatus}
+          isPromoting={isCloudBusy}
+          onCopyRoomCode={() => void handleCopyRoomCode()}
+          onCopyRoomLink={() => void handleCopyRoomLink()}
+          onPromoteToCloud={() => void handlePromoteToCloud()}
           onExportJson={handleExportJson}
-          onCopyText={handleCopyText}
+          onCopyText={() => void handleCopyText()}
           onImportJson={handleImportJson}
           onGoHome={() => {
             setDataModalOpen(false);

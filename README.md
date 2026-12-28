@@ -5,11 +5,13 @@ Una web app leggera e pensata per il tavolo da gioco per accompagnare le partite
 ## Funzionalità
 
 - **Start partita rapido**: scegli nome della tribù (o genera un nome casuale) e modalità **Base (Gen 0–3)** oppure **Esperto (Gen 0–5)**.
+- **Stanze condivise in tempo reale (Supabase)**: ogni nuova partita genera un codice stanza di 6 caratteri (e un link `?room=CODICE`) per far entrare gli altri giocatori dal telefono e vedere/aggiungere parole in tempo reale.
+- **Stanze recenti e fallback locale**: tutto resta comunque salvato in locale nel browser (`localStorage`), con elenco delle stanze recenti e possibilità di caricare online in un clic una partita iniziata offline.
 - **Setup Generazione 0**: avanzamento `x / 18` parole di base e scorciatoie rapide per le 4 parole obbligatorie (**Sì, No, Io, Sapere**).
 - **Dizionario vivo**: aggiungi parole al volo mentre giocate, con avviso automatico se inventate una pronuncia già esistente, categoria opzionale e note (accento, gesto, etimologia).
 - **Consultazione veloce**: ricerca istantanea, filtro per generazione, ordinamento per **pronuncia**, **significato**, **più recenti** o **generazione**, e indice rapido **A–Z**.
 - **Vista grande da tavolo**: tocca una parola per mostrarla grande agli altri giocatori, modificarla o eliminarla.
-- **Salvataggio automatico & Backup**: tutto resta salvato in locale nel browser (`localStorage`), con esportazione/importazione `.json` e copia testuale del dizionario.
+- **Backup**: esportazione/importazione `.json` e copia testuale del dizionario.
 
 ## Sviluppo locale
 
@@ -19,6 +21,14 @@ Richiede **Node.js 20+**.
 npm install
 npm run dev
 ```
+
+### Abilitare la sincronizzazione cloud (Supabase) in locale
+
+1. Copia `.env.example` in `.env.local` (file ignorato da Git).
+2. Inserisci `VITE_SUPABASE_URL` e `VITE_SUPABASE_ANON_KEY` (la **publishable / anon key**, mai la secret key né la password del database).
+3. Esegui [`supabase/schema.sql`](supabase/schema.sql) nello SQL Editor del tuo progetto Supabase per creare le tabelle `games` e `words`, i trigger, le policy RLS e la pubblicazione Realtime.
+
+> **Nota sicurezza**: le stanze usano un modello collaborativo senza login basato su codice stanza di 6 caratteri (chi ha il codice/link può leggere e modificare le parole di quella stanza). Se in futuro vorrete stanze private, si può aggiungere Supabase Auth restringendo le policy RLS.
 
 Altre utili verifiche prima di fare push:
 
@@ -45,8 +55,8 @@ git push -u origin feat/descrizione-breve
 
 Il repository include già il workflow [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) e `base: './'` in [`vite.config.ts`](vite.config.ts).
 
-1. Su GitHub vai in **Settings → Pages**.
-2. Sotto **Build and deployment → Source**, seleziona **GitHub Actions**.
+1. Su GitHub vai in **Settings → Pages** e sotto **Build and deployment → Source** seleziona **GitHub Actions**.
+2. In **Settings → Secrets and variables → Actions → Variables**, imposta `VITE_SUPABASE_URL` e `VITE_SUPABASE_ANON_KEY` (pubbliche).
 3. Ogni push su `main` compilerà e pubblicherà automaticamente il sito su `https://<tuo-utente>.github.io/<nome-repo>/`.
 
 > **Nota**: sui profili GitHub gratuiti, GitHub Pages richiede che il repository sia **pubblico**.
@@ -55,18 +65,21 @@ Il repository include già il workflow [`.github/workflows/deploy.yml`](.github/
 
 ```text
 src/
-  types.ts                    # Tipi principali (GameState, WordEntry, ...)
+  types.ts                    # Tipi principali (GameState, WordEntry, SyncStatus, ...)
   constants.ts                # Generazioni, parole obbligatorie Gen 0, categorie
   utils.ts                    # Ricerca, ordinamento, raggruppamento A-Z, duplicati
-  storage.ts                  # localStorage, export/import JSON e testo
+  storage.ts                  # localStorage, stanze recenti, export/import JSON e testo
+  supabase.ts                 # Client Supabase, CRUD stanze/parole e Realtime
   components/
-    StartScreen.tsx           # Schermata iniziale / nuova o riprendi partita
-    GameHeader.tsx            # Barra superiore con stepper generazione
+    StartScreen.tsx           # Schermata iniziale / crea o entra in stanza
+    GameHeader.tsx            # Barra superiore con stato sync e stepper generazione
     GenZeroBanner.tsx         # Checklist delle 18 parole base di Gen 0
     WordModal.tsx             # Modale aggiunta / modifica parola
     WordDetailModal.tsx       # Vista ingrandita da tavolo della parola
-    DataModal.tsx             # Copia, esporta, importa e reset partita
+    DataModal.tsx             # Condivisione stanza, copia, esporta, importa e uscita
     HelpModal.tsx             # Promemoria rapido regole e scorciatoie
-  App.tsx                     # Stato principale e orchestrazione
+  App.tsx                     # Stato principale, sync ottimistico e orchestrazione
   index.css                   # Stili e palette editoriale responsive
+supabase/
+  schema.sql                  # Schema Postgres, trigger, RLS e Realtime
 ```

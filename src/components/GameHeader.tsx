@@ -1,9 +1,18 @@
-import { BookOpen, ChevronLeft, ChevronRight, Download, HelpCircle, Plus } from 'lucide-react';
+import {
+  BookOpen,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  HelpCircle,
+  Plus,
+  Share2,
+} from 'lucide-react';
 import { getMaxGeneration } from '../constants';
-import { GameState } from '../types';
+import { GameState, SyncStatus } from '../types';
 
 interface GameHeaderProps {
   game: GameState;
+  syncStatus: SyncStatus;
   onChangeGeneration: (nextGen: number) => void;
   onOpenAdd: () => void;
   onOpenData: () => void;
@@ -11,8 +20,18 @@ interface GameHeaderProps {
   onGoHome: () => void;
 }
 
+function getSyncLabel(status: SyncStatus, roomCode?: string): string {
+  if (!roomCode) return 'Locale';
+  if (status === 'live') return roomCode;
+  if (status === 'syncing') return `${roomCode} · Sync`;
+  if (status === 'connecting') return `${roomCode} · ...`;
+  if (status === 'error') return `${roomCode} · Offline`;
+  return roomCode;
+}
+
 export function GameHeader({
   game,
+  syncStatus,
   onChangeGeneration,
   onOpenAdd,
   onOpenData,
@@ -20,6 +39,7 @@ export function GameHeader({
   onGoHome,
 }: GameHeaderProps) {
   const maxGen = getMaxGeneration(game.mode);
+  const syncLabel = getSyncLabel(syncStatus, game.roomCode);
 
   return (
     <header className="game-header">
@@ -41,7 +61,19 @@ export function GameHeader({
                 {game.words.length} {game.words.length === 1 ? 'parola' : 'parole'}
               </span>
               <span>·</span>
-              <span>{game.mode === 'expert' ? 'Esperto' : 'Base'}</span>
+              <button
+                type="button"
+                className={`sync-pill sync-pill-${game.roomCode ? syncStatus : 'offline'}`}
+                onClick={onOpenData}
+                title={
+                  game.roomCode
+                    ? 'Apri codice stanza e condivisione'
+                    : 'Partita salvata solo in locale — clicca per condividere online'
+                }
+              >
+                <span className="sync-dot" />
+                {syncLabel}
+              </button>
             </div>
           </div>
         </div>
@@ -94,10 +126,10 @@ export function GameHeader({
             type="button"
             className="icon-btn"
             onClick={onOpenData}
-            title="Salvataggio, esporta e menu partita"
-            aria-label="Salvataggio, esporta e menu partita"
+            title={game.roomCode ? 'Condividi stanza, esporta e menu' : 'Salvataggio, esporta e menu'}
+            aria-label={game.roomCode ? 'Condividi stanza, esporta e menu' : 'Salvataggio, esporta e menu'}
           >
-            <Download size={18} />
+            {game.roomCode ? <Share2 size={18} /> : <Download size={18} />}
           </button>
         </div>
       </div>

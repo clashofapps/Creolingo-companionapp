@@ -1,6 +1,9 @@
 import { STORAGE_KEY } from './constants';
-import { GameMode, GameState, WordEntry } from './types';
+import { GameMode, GameState, SavedRoomSummary, WordEntry } from './types';
 import { createId } from './utils';
+
+const RECENT_ROOMS_KEY = 'creolingo-companion:recent-rooms:v1';
+const MAX_RECENT_ROOMS = 8;
 
 export function loadSavedGame(): GameState | null {
   try {
@@ -59,6 +62,10 @@ export function sanitizeGameState(input: unknown): GameState | null {
 
   return {
     id: typeof obj.id === 'string' && obj.id ? obj.id : createId(),
+    roomCode:
+      typeof obj.roomCode === 'string' && /^[A-Z2-9]{6}$/.test(obj.roomCode)
+        ? obj.roomCode
+        : undefined,
     tribeName:
       typeof obj.tribeName === 'string' && obj.tribeName.trim()
         ? obj.tribeName.trim()
@@ -97,9 +104,10 @@ export function formatDictionaryAsText(state: GameState): string {
   const sorted = [...state.words].sort((a, b) =>
     a.pronunciation.localeCompare(b.pronunciation, 'it', { sensitivity: 'base' })
   );
+  const roomLine = state.roomCode ? ` | Stanza: ${state.roomCode}` : '';
   const lines = [
     `Dizionario Creolingo — ${state.tribeName}`,
-    `Modalità: ${state.mode === 'expert' ? 'Esperto' : 'Base'} | Generazione attuale: ${state.currentGeneration} | Parole: ${state.words.length}`,
+    `Modalità: ${state.mode === 'expert' ? 'Esperto' : 'Base'} | Generazione attuale: ${state.currentGeneration} | Parole: ${state.words.length}${roomLine}`,
     '',
     ...sorted.map((w) => {
       const note = w.note ? ` (${w.note})` : '';
@@ -107,4 +115,58 @@ export function formatDictionaryAsText(state: GameState): string {
     }),
   ];
   return lines.join('\n');
+}
+
+export function loadRecentRooms(): SavedRoomSummary[] {
+  try {
+    const raw = localStorage.getItem(RECENT_ROOMS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (r): r is SavedRoomSummary =>
+          Boolean(r) &&
+          typeof r === 'object' &&
+          typeof r.roomCode === 'string' &&
+          typeof r.gameId === 'string' &&
+          typeof r.tribeName === 'string'
+      )
+      .slice(0, MAX_RECENT_ROOMS);
+  } catch {
+    return [];
+  }
+}
+
+export function rememberRecentRoom(state: GameState): SavedRoomSummary[] {
+  if (!state.roomCode) return loadRecentRooms();
+  const entry: SavedRoomSummary = {
+    roomCode: state.roomCode,
+    gameId: state.id,
+    tribeName: state.tribeName,
+    mode: state.mode,
+    currentGeneration: state.currentGeneration,
+    wordCount: state.words.length,
+    updatedAt: state.updatedAt || Date.now(),
+  };
+  const next = [
+    entry,
+    ...loadRecentRooms().filter((r) => r.roomCode !== state.roomCode),
+  ].slice(0, MAX_RECENT_ROOMS);
+  try {
+    localStorage.setItem(RECENT_ROOMS_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return next;
+}
+
+export function forgetRecentRoom(roomCode: string): SavedRoomSummary[] {
+  const next = loadRecentRooms().filter((r) => r.roomCode !== roomCode);
+  try {
+    localStorage.setItem(RECENT_ROOMS_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage errors
+  }
+  return next;
 }

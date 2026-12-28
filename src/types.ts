@@ -2,6 +2,8 @@ export type GameMode = 'base' | 'expert';
 
 export type SortMode = 'pronunciation' | 'meaning' | 'newest' | 'generation';
 
+export type SyncStatus = 'offline' | 'connecting' | 'live' | 'syncing' | 'error';
+
 export type WordCategory =
   | 'base'
   | 'quotidiano'
@@ -30,11 +32,23 @@ export interface WordEntry {
 
 export interface GameState {
   id: string;
+  /** Codice stanza condivisibile (presente quando sincronizzata su Supabase) */
+  roomCode?: string;
   tribeName: string;
   mode: GameMode;
   currentGeneration: number;
   words: WordEntry[];
   startedAt: number;
+  updatedAt: number;
+}
+
+export interface SavedRoomSummary {
+  roomCode: string;
+  gameId: string;
+  tribeName: string;
+  mode: GameMode;
+  currentGeneration: number;
+  wordCount: number;
   updatedAt: number;
 }
 
