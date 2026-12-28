@@ -1,38 +1,50 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Plus, Search, Star, X } from 'lucide-react';
-import { getMaxGeneration, CATEGORY_META } from './constants';
+import { Check, Crown, Plus, Search, Star, X } from 'lucide-react';
+import { CATEGORY_META, getMaxGeneration } from './constants';
 import { DataModal } from './components/DataModal';
 import { GameHeader } from './components/GameHeader';
 import { GenZeroBanner } from './components/GenZeroBanner';
 import { HelpModal } from './components/HelpModal';
+import { JoinRoomModal } from './components/JoinRoomModal';
+import { LobbyView } from './components/LobbyView';
 import { StartScreen } from './components/StartScreen';
+import { TurnCard } from './components/TurnCard';
 import { WordDetailModal } from './components/WordDetailModal';
 import { WordModal } from './components/WordModal';
 import {
   exportGameAsJson,
   forgetRecentRoom,
   formatDictionaryAsText,
+  getOrCreateClientId,
   loadRecentRooms,
   loadSavedGame,
   rememberRecentRoom,
   sanitizeGameState,
   saveGame,
+  saveLastNickname,
 } from './storage';
 import {
   buildRoomShareUrl,
+  claimCloudLeader,
   createCloudGame,
   deleteCloudWord,
   fetchCloudGameByCode,
+  forceSetCloudLeader,
   getRoomCodeFromUrl,
   isSupabaseConfigured,
+  joinCloudPlayer,
+  leaveCloudPlayer,
+  RealtimeSubscriptionHandle,
   setRoomCodeInUrl,
+  sortPlayers,
   subscribeToCloudGame,
-  updateCloudGameGeneration,
+  updateCloudGameState,
   upsertCloudWord,
 } from './supabase';
 import {
   GameMode,
   GameState,
+  PlayerEntry,
   SavedRoomSummary,
   SortMode,
   SyncStatus,
@@ -48,6 +60,8 @@ import {
 
 type Screen = 'start' | 'game';
 
+const LEADER_FAILOVER_GRACE_MS = 4000;
+
 function mergeWord(words: WordEntry[], incoming: WordEntry): WordEntry[] {
   const idx = words.findIndex((w) => w.id === incoming.id);
   if (idx === -1) return [...words, incoming];
@@ -56,15 +70,44 @@ function mergeWord(words: WordEntry[], incoming: WordEntry): WordEntry[] {
   return next;
 }
 
+function mergePlayer(players: PlayerEntry[], incoming: PlayerEntry): PlayerEntry[] {
+  const idx = players.findIndex(
+    (p) => p.id === incoming.id || p.clientId === incoming.clientId
+  );
+  if (idx === -1) return sortPlayers([...players, incoming]);
+  const next = [...players];
+  next[idx] = incoming;
+  return sortPlayers(next);
+}
+
+function getNextTurnClientId(
+  players: PlayerEntry[],
+  currentTurnClientId?: string
+): string | null {
+  const ordered = sortPlayers(players);
+  if (ordered.length === 0) return null;
+  if (!currentTurnClientId) return ordered[0].clientId;
+  const idx = ordered.findIndex((p) => p.clientId === currentTurnClientId);
+  if (idx === -1) return ordered[0].clientId;
+  return ordered[(idx + 1) % ordered.length].clientId;
+}
+
 export default function App() {
+  const myClientId = useMemo(() => getOrCreateClientId(), []);
+
   const [game, setGame] = useState<GameState | null>(() => loadSavedGame());
   const [recentRooms, setRecentRooms] = useState<SavedRoomSummary[]>(() =>
     loadRecentRooms()
   );
   const [screen, setScreen] = useState<Screen>('start');
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('offline');
+  const [onlineClientIds, setOnlineClientIds] = useState<Set<string>>(() => new Set());
+  const [isPresenceReady, setIsPresenceReady] = useState(false);
+
   const [isCloudBusy, setIsCloudBusy] = useState(false);
   const [joinError, setJoinError] = useState('');
+  const [joinModalOpen, setJoinModalOpen] = useState(false);
+  const [leaderAlert, setLeaderAlert] = useState<string | null>(null);
 
   const [search, setSearch] = useState('');
   const [sortMode, setSortMode] = useState<SortMode>('pronunciation');
@@ -81,18 +124,34 @@ export default function App() {
 
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const leaderAlertTimerRef = useRef<number | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const pendingWritesRef = useRef(0);
   const autoJoinAttemptedRef = useRef(false);
   const initialUrlRoomRef = useRef<string | null>(getRoomCodeFromUrl());
   const hasLeftInitialRoomRef = useRef(false);
+  const subscriptionRef = useRef<RealtimeSubscriptionHandle | null>(null);
+  const lastLeaderRef = useRef<{
+    gameId: string;
+    clientId?: string;
+    nickname?: string;
+  } | null>(null);
+  const failoverInFlightRef = useRef(false);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
     if (toastTimerRef.current) {
       window.clearTimeout(toastTimerRef.current);
     }
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3000);
+  }, []);
+
+  const showLeaderAlert = useCallback((message: string) => {
+    setLeaderAlert(message);
+    if (leaderAlertTimerRef.current) {
+      window.clearTimeout(leaderAlertTimerRef.current);
+    }
+    leaderAlertTimerRef.current = window.setTimeout(() => setLeaderAlert(null), 9000);
   }, []);
 
   const beginSync = useCallback(() => {
@@ -109,6 +168,32 @@ export default function App() {
     }
   }, []);
 
+  const myPlayer = useMemo(() => {
+    if (!game) return null;
+    return game.players.find((p) => p.clientId === myClientId) ?? null;
+  }, [game, myClientId]);
+
+  const leaderPlayer = useMemo(() => {
+    if (!game?.leaderClientId) return null;
+    return game.players.find((p) => p.clientId === game.leaderClientId) ?? null;
+  }, [game]);
+
+  const activeTurnPlayer = useMemo(() => {
+    if (!game || game.players.length === 0) return null;
+    if (game.currentTurnClientId) {
+      const match = game.players.find((p) => p.clientId === game.currentTurnClientId);
+      if (match) return match;
+    }
+    return game.players[0];
+  }, [game]);
+
+  const isCloudGame = Boolean(game?.roomCode && isSupabaseConfigured);
+  const isLeader = Boolean(isCloudGame && myPlayer && game?.leaderClientId === myClientId);
+  const isPureDisplay = Boolean(isCloudGame && !myPlayer);
+  const isMyTurn = Boolean(activeTurnPlayer && activeTurnPlayer.clientId === myClientId);
+  const canAdvanceTurn = !isCloudGame || isLeader || isMyTurn || isPureDisplay;
+  const isLobbyPhase = Boolean(isCloudGame && game?.phase === 'lobby');
+
   // Keep localStorage cache & recent rooms updated
   useEffect(() => {
     saveGame(game);
@@ -120,6 +205,7 @@ export default function App() {
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (leaderAlertTimerRef.current) window.clearTimeout(leaderAlertTimerRef.current);
     };
   }, []);
 
@@ -153,8 +239,15 @@ export default function App() {
         setSearch('');
         setGenFilter('all');
         setSortMode('pronunciation');
+        setLeaderAlert(null);
         setScreen('game');
-        showToast(`Entrato nella stanza ${loaded.roomCode}`);
+
+        const alreadyMember = loaded.players.some((p) => p.clientId === myClientId);
+        if (!alreadyMember) {
+          setJoinModalOpen(true);
+        } else {
+          showToast(`Bentornato nella stanza ${loaded.roomCode}`);
+        }
       } catch {
         const msg = 'Impossibile connettersi al cloud. Riprova tra poco.';
         setJoinError(msg);
@@ -163,7 +256,7 @@ export default function App() {
         setIsCloudBusy(false);
       }
     },
-    [showToast]
+    [myClientId, showToast]
   );
 
   // Auto-join room from shared URL (?room=XXXXXX)
@@ -176,16 +269,20 @@ export default function App() {
     }
   }, [joinCloudRoom]);
 
-  // Real-time Supabase subscription when inside a cloud room
+  // Real-time Supabase subscription (games, words, players, presence)
   const activeCloudGameId = screen === 'game' && game?.roomCode ? game.id : null;
 
   useEffect(() => {
     if (!activeCloudGameId || !isSupabaseConfigured) {
       setSyncStatus('offline');
+      setOnlineClientIds(new Set());
+      setIsPresenceReady(false);
+      subscriptionRef.current = null;
       return;
     }
 
-    const unsubscribe = subscribeToCloudGame(activeCloudGameId, {
+    setIsPresenceReady(false);
+    const handle = subscribeToCloudGame(activeCloudGameId, myClientId, {
       onGameUpdate: (patch) => {
         setGame((prev) => {
           if (!prev || prev.id !== activeCloudGameId) return prev;
@@ -193,8 +290,31 @@ export default function App() {
             ...prev,
             tribeName: patch.tribeName,
             mode: patch.mode,
+            phase: patch.phase,
+            leaderClientId: patch.leaderClientId,
+            currentTurnClientId: patch.currentTurnClientId,
             currentGeneration: patch.currentGeneration,
             updatedAt: patch.updatedAt,
+          };
+        });
+      },
+      onPlayerUpsert: (incoming) => {
+        setGame((prev) => {
+          if (!prev || prev.id !== activeCloudGameId) return prev;
+          return {
+            ...prev,
+            players: mergePlayer(prev.players, incoming),
+          };
+        });
+      },
+      onPlayerDelete: (playerId, clientId) => {
+        setGame((prev) => {
+          if (!prev || prev.id !== activeCloudGameId) return prev;
+          return {
+            ...prev,
+            players: prev.players.filter(
+              (p) => p.id !== playerId && (!clientId || p.clientId !== clientId)
+            ),
           };
         });
       },
@@ -220,6 +340,10 @@ export default function App() {
         });
         setDetailWord((prev) => (prev && prev.id === wordId ? null : prev));
       },
+      onPresenceSync: (online) => {
+        setOnlineClientIds(online);
+        setIsPresenceReady(true);
+      },
       onStatusChange: (status) => {
         if (pendingWritesRef.current === 0 || status === 'error') {
           setSyncStatus(status);
@@ -227,11 +351,126 @@ export default function App() {
       },
     });
 
-    return unsubscribe;
-  }, [activeCloudGameId]);
+    subscriptionRef.current = handle;
+    return () => {
+      handle.unsubscribe();
+      subscriptionRef.current = null;
+      setOnlineClientIds(new Set());
+      setIsPresenceReady(false);
+    };
+  }, [activeCloudGameId, myClientId]);
+
+  // Track this device in Realtime Presence once joined as a player
+  useEffect(() => {
+    if (!activeCloudGameId || !subscriptionRef.current) return;
+    void subscriptionRef.current.trackPlayer(myPlayer);
+  }, [activeCloudGameId, myPlayer]);
+
+  // Detect & announce Capotribù changes across all screens
+  useEffect(() => {
+    if (!game?.roomCode || screen !== 'game') {
+      lastLeaderRef.current = null;
+      return;
+    }
+
+    const currentLeaderId = game.leaderClientId;
+    const currentLeaderNick = game.players.find(
+      (p) => p.clientId === currentLeaderId
+    )?.nickname;
+
+    const prev = lastLeaderRef.current;
+    if (!prev || prev.gameId !== game.id) {
+      lastLeaderRef.current = {
+        gameId: game.id,
+        clientId: currentLeaderId,
+        nickname: currentLeaderNick,
+      };
+      return;
+    }
+
+    if (prev.clientId !== currentLeaderId) {
+      if (currentLeaderId && prev.clientId) {
+        const oldName = prev.nickname || 'Il precedente Capotribù';
+        const newName = currentLeaderNick || 'un altro giocatore';
+        if (currentLeaderId === myClientId) {
+          const msg = `Sei il nuovo Capotribù! ${oldName} si è disconnesso o è uscito.`;
+          showLeaderAlert(msg);
+          showToast('Ora sei il Capotribù!');
+        } else {
+          const msg = `Cambio Capotribù: ${oldName} non è più connesso. Ora guida la partita ${newName}!`;
+          showLeaderAlert(msg);
+          showToast(`Nuovo Capotribù: ${newName}`);
+        }
+      } else if (currentLeaderId && !prev.clientId && currentLeaderNick) {
+        showToast(
+          currentLeaderId === myClientId
+            ? 'Sei il Capotribù della stanza!'
+            : `${currentLeaderNick} è il Capotribù!`
+        );
+      }
+    }
+
+    lastLeaderRef.current = {
+      gameId: game.id,
+      clientId: currentLeaderId,
+      nickname: currentLeaderNick ?? prev.nickname,
+    };
+  }, [game?.id, game?.roomCode, game?.leaderClientId, game?.players, screen, myClientId, showLeaderAlert, showToast]);
+
+  // Deterministic Capotribù election & failover when leader disconnects
+  useEffect(() => {
+    if (!activeCloudGameId || !game || !myPlayer || !isPresenceReady) return;
+
+    const currentLeaderId = game.leaderClientId ?? null;
+    const onlinePlayers = sortPlayers(
+      game.players.filter(
+        (p) => onlineClientIds.has(p.clientId) || p.clientId === myClientId
+      )
+    );
+    if (onlinePlayers.length === 0) return;
+
+    // Leader is still online -> nothing to do
+    if (
+      currentLeaderId &&
+      (onlineClientIds.has(currentLeaderId) || currentLeaderId === myClientId)
+    ) {
+      return;
+    }
+
+    // Only the earliest-joined online player attempts promotion (CAS prevents races)
+    if (onlinePlayers[0].clientId !== myClientId) return;
+
+    const delayMs = currentLeaderId === null ? 0 : LEADER_FAILOVER_GRACE_MS;
+    const timer = window.setTimeout(() => {
+      if (failoverInFlightRef.current) return;
+      failoverInFlightRef.current = true;
+      void claimCloudLeader(activeCloudGameId, myClientId, currentLeaderId)
+        .then((claimed) => {
+          if (claimed) {
+            setGame((prev) =>
+              prev && prev.id === activeCloudGameId
+                ? { ...prev, leaderClientId: myClientId }
+                : prev
+            );
+          }
+        })
+        .catch(() => {
+          // Ignore transient network errors; next sync will retry
+        })
+        .finally(() => {
+          failoverInFlightRef.current = false;
+        });
+    }, delayMs);
+
+    return () => window.clearTimeout(timer);
+  }, [activeCloudGameId, game, myPlayer, myClientId, onlineClientIds, isPresenceReady]);
 
   const anyModalOpen =
-    wordModalState.open || Boolean(detailWord) || dataModalOpen || helpModalOpen;
+    wordModalState.open ||
+    Boolean(detailWord) ||
+    dataModalOpen ||
+    helpModalOpen ||
+    joinModalOpen;
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -240,6 +479,7 @@ export default function App() {
         setDetailWord(null);
         setDataModalOpen(false);
         setHelpModalOpen(false);
+        if (joinModalOpen) setJoinModalOpen(false);
         return;
       }
 
@@ -256,7 +496,7 @@ export default function App() {
       if (e.key === '/') {
         e.preventDefault();
         searchInputRef.current?.focus();
-      } else if (e.key.toLowerCase() === 'n') {
+      } else if (e.key.toLowerCase() === 'n' && (!isLobbyPhase || isLeader)) {
         e.preventDefault();
         setWordModalState({ open: true });
       }
@@ -264,18 +504,19 @@ export default function App() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [screen, anyModalOpen]);
+  }, [screen, anyModalOpen, joinModalOpen, isLobbyPhase, isLeader]);
 
   const handleStartNew = async (tribeName: string, mode: GameMode) => {
     const draft = createNewGame(tribeName, mode);
     if (isSupabaseConfigured) {
       setIsCloudBusy(true);
       try {
-        const cloudGame = await createCloudGame(draft.tribeName, draft.mode);
+        const cloudGame = await createCloudGame(draft.tribeName, draft.mode, [], 0, 'lobby');
         setGame(cloudGame);
         setSearch('');
         setGenFilter('all');
         setSortMode('pronunciation');
+        setLeaderAlert(null);
         setScreen('game');
         showToast(`Stanza creata: ${cloudGame.roomCode}`);
         return;
@@ -290,18 +531,57 @@ export default function App() {
     setSearch('');
     setGenFilter('all');
     setSortMode('pronunciation');
+    setLeaderAlert(null);
     setScreen('game');
     showToast(`Partita iniziata: ${draft.tribeName}`);
+  };
+
+  const handleJoinAsPlayer = async (nickname: string) => {
+    if (!game?.roomCode || !isSupabaseConfigured) return;
+    setIsCloudBusy(true);
+    try {
+      const player = await joinCloudPlayer(game.id, myClientId, nickname);
+      saveLastNickname(player.nickname);
+      const shouldClaimFirstLeader = !game.leaderClientId && game.players.length === 0;
+
+      setGame((prev) => {
+        if (!prev || prev.id !== game.id) return prev;
+        return {
+          ...prev,
+          players: mergePlayer(prev.players, player),
+          leaderClientId: shouldClaimFirstLeader ? player.clientId : prev.leaderClientId,
+        };
+      });
+      setJoinModalOpen(false);
+      await subscriptionRef.current?.trackPlayer(player);
+
+      if (shouldClaimFirstLeader) {
+        const claimed = await claimCloudLeader(game.id, player.clientId, null);
+        if (claimed) {
+          showToast(`Sei il Capotribù, ${player.nickname}!`);
+          return;
+        }
+      }
+      showToast(`Sei entrato come ${player.nickname}`);
+    } catch {
+      showToast('Errore nell’ingresso alla stanza');
+    } finally {
+      setIsCloudBusy(false);
+    }
   };
 
   const handleResume = () => {
     if (!game) return;
     setScreen('game');
     if (game.roomCode && isSupabaseConfigured) {
-      // Refresh latest cloud words silently in background
       void fetchCloudGameByCode(game.roomCode)
         .then((latest) => {
-          if (latest) setGame(latest);
+          if (latest) {
+            setGame(latest);
+            if (!latest.players.some((p) => p.clientId === myClientId)) {
+              setJoinModalOpen(true);
+            }
+          }
         })
         .catch(() => {
           setSyncStatus('error');
@@ -323,21 +603,89 @@ export default function App() {
       currentGeneration: clamped,
       updatedAt: Date.now(),
     });
-    showToast(`Passati alla Generazione ${clamped}`);
+    showToast(`Era aggiornata: Generazione ${clamped}`);
 
     if (game.roomCode && isSupabaseConfigured) {
       beginSync();
       try {
-        await updateCloudGameGeneration(game.id, clamped);
+        await updateCloudGameState(game.id, { currentGeneration: clamped });
         endSync(false);
       } catch {
         endSync(true);
         setGame((prev) =>
           prev && prev.id === game.id ? { ...prev, currentGeneration: prevGen } : prev
         );
-        showToast('Errore di sincronizzazione: generazione non salvata');
+        showToast('Errore di sincronizzazione: era non salvata');
       }
     }
+  };
+
+  const handleStartMatch = async () => {
+    if (!game || !isCloudGame) return;
+    const firstTurn = game.leaderClientId ?? game.players[0]?.clientId ?? null;
+    const nextGen = game.currentGeneration === 0 ? 1 : game.currentGeneration;
+
+    setGame({
+      ...game,
+      phase: 'playing',
+      currentGeneration: nextGen,
+      currentTurnClientId: firstTurn ?? undefined,
+      updatedAt: Date.now(),
+    });
+
+    const firstNick = game.players.find((p) => p.clientId === firstTurn)?.nickname;
+    showToast(
+      firstNick
+        ? `Partita avviata! Tocca a ${firstNick}`
+        : 'Partita avviata!'
+    );
+
+    beginSync();
+    try {
+      await updateCloudGameState(game.id, {
+        phase: 'playing',
+        currentGeneration: nextGen,
+        currentTurnClientId: firstTurn,
+      });
+      endSync(false);
+    } catch {
+      endSync(true);
+      showToast('Errore nell’avvio della partita');
+    }
+  };
+
+  const handleSetTurnPlayer = async (nextClientId: string) => {
+    if (!game || !isCloudGame) return;
+    const prevTurn = game.currentTurnClientId;
+    const nextNick = game.players.find((p) => p.clientId === nextClientId)?.nickname;
+
+    setGame((prev) =>
+      prev && prev.id === game.id
+        ? { ...prev, currentTurnClientId: nextClientId, updatedAt: Date.now() }
+        : prev
+    );
+    if (nextNick) {
+      showToast(`Tocca a ${nextNick}`);
+    }
+
+    beginSync();
+    try {
+      await updateCloudGameState(game.id, { currentTurnClientId: nextClientId });
+      endSync(false);
+    } catch {
+      endSync(true);
+      setGame((prev) =>
+        prev && prev.id === game.id ? { ...prev, currentTurnClientId: prevTurn } : prev
+      );
+      showToast('Errore nel cambio turno');
+    }
+  };
+
+  const handleAdvanceTurn = async () => {
+    if (!game) return;
+    const nextId = getNextTurnClientId(game.players, activeTurnPlayer?.clientId);
+    if (!nextId) return;
+    await handleSetTurnPlayer(nextId);
   };
 
   const handleSaveWord = (
@@ -349,7 +697,7 @@ export default function App() {
       note?: string;
       isCore?: boolean;
     },
-    keepOpen: boolean
+    options: { keepOpen?: boolean; advanceTurn?: boolean } = {}
   ) => {
     if (!game) return;
     const now = Date.now();
@@ -407,7 +755,7 @@ export default function App() {
     );
     showToast(`Aggiunta «${data.pronunciation}»`);
 
-    if (!keepOpen) {
+    if (!options.keepOpen) {
       setWordModalState({ open: false });
     }
 
@@ -431,6 +779,10 @@ export default function App() {
           );
           showToast('Errore nel salvataggio cloud: parola non sincronizzata');
         });
+    }
+
+    if (options.advanceTurn && game.players.length > 0 && isCloudGame) {
+      void handleAdvanceTurn();
     }
   };
 
@@ -477,7 +829,8 @@ export default function App() {
         game.tribeName,
         game.mode,
         game.words,
-        game.currentGeneration
+        game.currentGeneration,
+        'lobby'
       );
       setGame(cloudGame);
       showToast(`Stanza creata: ${cloudGame.roomCode}`);
@@ -533,8 +886,7 @@ export default function App() {
         showToast('File JSON non valido');
         return;
       }
-      // Import as local game so user explicitly chooses if they want to create a new shared room
-      setGame({ ...parsed, roomCode: undefined });
+      setGame({ ...parsed, roomCode: undefined, phase: 'playing', players: [] });
       setSearch('');
       setGenFilter('all');
       setDataModalOpen(false);
@@ -545,9 +897,36 @@ export default function App() {
     }
   };
 
-  const handleResetGame = () => {
+  const handleResetGame = async () => {
+    if (game?.roomCode && myPlayer && isSupabaseConfigured) {
+      const remainingOnline = sortPlayers(
+        game.players.filter(
+          (p) => p.clientId !== myClientId && onlineClientIds.has(p.clientId)
+        )
+      );
+      const remainingAny = sortPlayers(
+        game.players.filter((p) => p.clientId !== myClientId)
+      );
+
+      try {
+        if (isLeader) {
+          await forceSetCloudLeader(game.id, remainingOnline[0]?.clientId ?? remainingAny[0]?.clientId ?? null);
+        }
+        if (game.currentTurnClientId === myClientId) {
+          await updateCloudGameState(game.id, {
+            currentTurnClientId: remainingAny[0]?.clientId ?? null,
+          });
+        }
+        await leaveCloudPlayer(game.id, myClientId);
+      } catch {
+        // Proceed with local cleanup even if offline
+      }
+    }
+
     setGame(null);
     setDataModalOpen(false);
+    setJoinModalOpen(false);
+    setLeaderAlert(null);
     setSearch('');
     setGenFilter('all');
     setScreen('start');
@@ -614,6 +993,8 @@ export default function App() {
       <GameHeader
         game={game}
         syncStatus={syncStatus}
+        isLeader={isLeader}
+        showAddButton={!isLobbyPhase || isLeader}
         onChangeGeneration={(g) => void handleChangeGeneration(g)}
         onOpenAdd={() => setWordModalState({ open: true })}
         onOpenData={() => setDataModalOpen(true)}
@@ -621,201 +1002,269 @@ export default function App() {
         onGoHome={() => setScreen('start')}
       />
 
+      {leaderAlert && (
+        <div className="leader-alert-wrap">
+          <div className="leader-alert" role="alert">
+            <Crown size={18} />
+            <span>{leaderAlert}</span>
+            <button
+              type="button"
+              className="leader-alert-close"
+              onClick={() => setLeaderAlert(null)}
+              aria-label="Chiudi avviso"
+            >
+              <X size={16} />
+            </button>
+          </div>
+        </div>
+      )}
+
       <main className="game-main">
-        {game.currentGeneration === 0 && (
-          <GenZeroBanner
-            words={game.words}
+        {isLobbyPhase ? (
+          <LobbyView
+            game={game}
+            myClientId={myClientId}
+            myPlayer={myPlayer}
+            leaderPlayer={leaderPlayer}
+            isLeader={isLeader}
+            onlineClientIds={onlineClientIds}
+            onCopyCode={() => void handleCopyRoomCode()}
+            onCopyLink={() => void handleCopyRoomLink()}
+            onOpenJoinAsPlayer={() => setJoinModalOpen(true)}
             onQuickAddMeaning={(meaning) =>
               setWordModalState({ open: true, initialMeaning: meaning })
             }
-            onAdvanceGeneration={() => void handleChangeGeneration(1)}
+            onOpenAddWord={() => setWordModalState({ open: true })}
+            onSelectWord={(word) => setDetailWord(word)}
+            onStartMatch={() => void handleStartMatch()}
           />
-        )}
-
-        <section className="toolbar" aria-label="Cerca e filtra parole">
-          <div className="toolbar-row">
-            <div className="search-box">
-              <Search size={17} className="search-icon" />
-              <input
-                ref={searchInputRef}
-                type="search"
-                className="input search-input"
-                placeholder="Cerca pronuncia o significato..."
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                aria-label="Cerca parole"
-              />
-              {search && (
-                <button
-                  type="button"
-                  className="search-clear"
-                  onClick={() => setSearch('')}
-                  aria-label="Pulisci ricerca"
-                >
-                  <X size={15} />
-                </button>
-              )}
-            </div>
-
-            <div className="sort-control">
-              <select
-                className="select sort-select"
-                value={sortMode}
-                onChange={(e) => setSortMode(e.target.value as SortMode)}
-                aria-label="Ordina parole"
-              >
-                <option value="pronunciation">A → Z Pronuncia</option>
-                <option value="meaning">A → Z Significato</option>
-                <option value="newest">Più recenti</option>
-                <option value="generation">Per generazione</option>
-              </select>
-            </div>
-          </div>
-
-          {availableGenerations.length > 1 && (
-            <div className="filter-strip" role="group" aria-label="Filtra per generazione">
-              <button
-                type="button"
-                className={`chip-btn ${genFilter === 'all' ? 'active' : ''}`}
-                onClick={() => setGenFilter('all')}
-              >
-                Tutte
-                <span className="chip-count">{game.words.length}</span>
-              </button>
-              {availableGenerations.map((g) => (
-                <button
-                  key={g}
-                  type="button"
-                  className={`chip-btn ${genFilter === g ? 'active' : ''}`}
-                  onClick={() => setGenFilter(g)}
-                >
-                  Gen {g}
-                  <span className="chip-count">{genCounts.get(g) ?? 0}</span>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {showAlphaRail && (
-            <nav className="alpha-rail" aria-label="Indice alfabetico rapido">
-              {groups.map((group) => (
-                <button
-                  key={group.key}
-                  type="button"
-                  className="alpha-btn"
-                  onClick={() => {
-                    const el = document.getElementById(group.key);
-                    el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                  }}
-                >
-                  {group.label}
-                </button>
-              ))}
-            </nav>
-          )}
-        </section>
-
-        {groups.length === 0 ? (
-          <div className="empty-state">
-            <div className="empty-icon">
-              <Plus size={24} />
-            </div>
-            <h2 className="empty-title">
-              {game.words.length === 0
-                ? 'Il dizionario è ancora vuoto'
-                : 'Nessuna parola trovata'}
-            </h2>
-            <p className="empty-text">
-              {game.words.length === 0
-                ? 'Iniziate a dare voce alla vostra tribù aggiungendo la prima parola inventata.'
-                : 'Prova a cambiare la ricerca o il filtro generazione.'}
-            </p>
-            {game.words.length === 0 ? (
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => setWordModalState({ open: true })}
-              >
-                <Plus size={17} />
-                Aggiungi prima parola
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  setSearch('');
-                  setGenFilter('all');
-                }}
-              >
-                Mostra tutte le parole
-              </button>
-            )}
-          </div>
         ) : (
-          <div className="word-groups">
-            {groups.map((group) => (
-              <section
-                key={group.key}
-                id={group.key}
-                className="word-group"
-                aria-label={group.label}
-              >
-                {sortMode !== 'newest' && (
-                  <div className="word-group-header">
-                    <span className="word-group-badge">{group.label}</span>
-                    <div className="word-group-line" />
-                    <span className="word-group-count">{group.words.length}</span>
-                  </div>
-                )}
+          <>
+            {isCloudGame && game.players.length > 0 && (
+              <TurnCard
+                game={game}
+                activePlayer={activeTurnPlayer}
+                leaderPlayer={leaderPlayer}
+                myClientId={myClientId}
+                onlineClientIds={onlineClientIds}
+                canAdvanceTurn={canAdvanceTurn}
+                onAdvanceTurn={() => void handleAdvanceTurn()}
+                onSelectTurnPlayer={(id) => void handleSetTurnPlayer(id)}
+                onChangeGeneration={(g) => void handleChangeGeneration(g)}
+                onAddWord={() => setWordModalState({ open: true })}
+              />
+            )}
 
-                <div className="word-grid">
-                  {group.words.map((word) => (
+            {game.currentGeneration === 0 && (
+              <GenZeroBanner
+                words={game.words}
+                onQuickAddMeaning={(meaning) =>
+                  setWordModalState({ open: true, initialMeaning: meaning })
+                }
+                onAdvanceGeneration={() => void handleChangeGeneration(1)}
+              />
+            )}
+
+            <section className="toolbar" aria-label="Cerca e filtra parole">
+              <div className="toolbar-row">
+                <div className="search-box">
+                  <Search size={17} className="search-icon" />
+                  <input
+                    ref={searchInputRef}
+                    type="search"
+                    className="input search-input"
+                    placeholder="Cerca pronuncia o significato..."
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    aria-label="Cerca parole"
+                  />
+                  {search && (
                     <button
-                      key={word.id}
                       type="button"
-                      className={`word-card ${word.isCore ? 'is-core' : ''}`}
-                      onClick={() => setDetailWord(word)}
+                      className="search-clear"
+                      onClick={() => setSearch('')}
+                      aria-label="Pulisci ricerca"
                     >
-                      <div className="word-card-top">
-                        <h3 className="word-pronunciation">{word.pronunciation}</h3>
-                      </div>
-                      <p className="word-meaning">{word.meaning}</p>
-                      {word.note && (
-                        <p className="word-note-preview">{word.note}</p>
-                      )}
-                      <div className="word-card-footer">
-                        <span className="badge badge-gen">Gen {word.generation}</span>
-                        {word.isCore && (
-                          <span className="badge badge-core" title="Obbligatoria Gen 0">
-                            <Star size={10} />
-                            Chiave
-                          </span>
-                        )}
-                        {word.category && (
-                          <span className={`badge ${CATEGORY_META[word.category].colorClass}`}>
-                            {CATEGORY_META[word.category].label}
-                          </span>
-                        )}
-                      </div>
+                      <X size={15} />
+                    </button>
+                  )}
+                </div>
+
+                <div className="sort-control">
+                  <select
+                    className="select sort-select"
+                    value={sortMode}
+                    onChange={(e) => setSortMode(e.target.value as SortMode)}
+                    aria-label="Ordina parole"
+                  >
+                    <option value="pronunciation">A → Z Pronuncia</option>
+                    <option value="meaning">A → Z Significato</option>
+                    <option value="newest">Più recenti</option>
+                    <option value="generation">Per generazione</option>
+                  </select>
+                </div>
+              </div>
+
+              {availableGenerations.length > 1 && (
+                <div className="filter-strip" role="group" aria-label="Filtra per generazione">
+                  <button
+                    type="button"
+                    className={`chip-btn ${genFilter === 'all' ? 'active' : ''}`}
+                    onClick={() => setGenFilter('all')}
+                  >
+                    Tutte
+                    <span className="chip-count">{game.words.length}</span>
+                  </button>
+                  {availableGenerations.map((g) => (
+                    <button
+                      key={g}
+                      type="button"
+                      className={`chip-btn ${genFilter === g ? 'active' : ''}`}
+                      onClick={() => setGenFilter(g)}
+                    >
+                      Gen {g}
+                      <span className="chip-count">{genCounts.get(g) ?? 0}</span>
                     </button>
                   ))}
                 </div>
-              </section>
-            ))}
-          </div>
+              )}
+
+              {showAlphaRail && (
+                <nav className="alpha-rail" aria-label="Indice alfabetico rapido">
+                  {groups.map((group) => (
+                    <button
+                      key={group.key}
+                      type="button"
+                      className="alpha-btn"
+                      onClick={() => {
+                        const el = document.getElementById(group.key);
+                        el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                      }}
+                    >
+                      {group.label}
+                    </button>
+                  ))}
+                </nav>
+              )}
+            </section>
+
+            {groups.length === 0 ? (
+              <div className="empty-state">
+                <div className="empty-icon">
+                  <Plus size={24} />
+                </div>
+                <h2 className="empty-title">
+                  {game.words.length === 0
+                    ? 'Il dizionario è ancora vuoto'
+                    : 'Nessuna parola trovata'}
+                </h2>
+                <p className="empty-text">
+                  {game.words.length === 0
+                    ? 'Iniziate a dare voce alla vostra tribù aggiungendo la prima parola inventata.'
+                    : 'Prova a cambiare la ricerca o il filtro generazione.'}
+                </p>
+                {game.words.length === 0 ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => setWordModalState({ open: true })}
+                  >
+                    <Plus size={17} />
+                    Aggiungi prima parola
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      setSearch('');
+                      setGenFilter('all');
+                    }}
+                  >
+                    Mostra tutte le parole
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="word-groups">
+                {groups.map((group) => (
+                  <section
+                    key={group.key}
+                    id={group.key}
+                    className="word-group"
+                    aria-label={group.label}
+                  >
+                    {sortMode !== 'newest' && (
+                      <div className="word-group-header">
+                        <span className="word-group-badge">{group.label}</span>
+                        <div className="word-group-line" />
+                        <span className="word-group-count">{group.words.length}</span>
+                      </div>
+                    )}
+
+                    <div className="word-grid">
+                      {group.words.map((word) => (
+                        <button
+                          key={word.id}
+                          type="button"
+                          className={`word-card ${word.isCore ? 'is-core' : ''}`}
+                          onClick={() => setDetailWord(word)}
+                        >
+                          <div className="word-card-top">
+                            <h3 className="word-pronunciation">{word.pronunciation}</h3>
+                          </div>
+                          <p className="word-meaning">{word.meaning}</p>
+                          {word.note && (
+                            <p className="word-note-preview">{word.note}</p>
+                          )}
+                          <div className="word-card-footer">
+                            <span className="badge badge-gen">Gen {word.generation}</span>
+                            {word.isCore && (
+                              <span className="badge badge-core" title="Obbligatoria Gen 0">
+                                <Star size={10} />
+                                Chiave
+                              </span>
+                            )}
+                            {word.category && (
+                              <span className={`badge ${CATEGORY_META[word.category].colorClass}`}>
+                                {CATEGORY_META[word.category].label}
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+                ))}
+              </div>
+            )}
+          </>
         )}
       </main>
 
-      <button
-        type="button"
-        className="fab"
-        onClick={() => setWordModalState({ open: true })}
-        aria-label="Aggiungi nuova parola"
-      >
-        <Plus size={20} strokeWidth={2.5} />
-        Nuova parola
-      </button>
+      {(!isLobbyPhase || isLeader) && (
+        <button
+          type="button"
+          className="fab"
+          onClick={() => setWordModalState({ open: true })}
+          aria-label="Aggiungi nuova parola"
+        >
+          <Plus size={20} strokeWidth={2.5} />
+          Nuova parola
+        </button>
+      )}
+
+      {joinModalOpen && game.roomCode && (
+        <JoinRoomModal
+          tribeName={game.tribeName}
+          roomCode={game.roomCode}
+          playerCount={game.players.length}
+          isBusy={isCloudBusy}
+          canClose
+          onJoin={(nick) => void handleJoinAsPlayer(nick)}
+          onClose={() => setJoinModalOpen(false)}
+        />
+      )}
 
       {wordModalState.open && (
         <WordModal
@@ -824,6 +1273,9 @@ export default function App() {
           existingWords={game.words}
           editingWord={wordModalState.editingWord}
           initialMeaning={wordModalState.initialMeaning}
+          canSaveAndAdvanceTurn={
+            !isLobbyPhase && isCloudGame && game.players.length > 0 && canAdvanceTurn
+          }
           onSave={handleSaveWord}
           onClose={() => setWordModalState({ open: false })}
         />
@@ -857,7 +1309,7 @@ export default function App() {
             setDataModalOpen(false);
             setScreen('start');
           }}
-          onResetGame={handleResetGame}
+          onResetGame={() => void handleResetGame()}
           onClose={() => setDataModalOpen(false)}
         />
       )}

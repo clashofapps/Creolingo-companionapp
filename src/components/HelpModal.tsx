@@ -32,6 +32,16 @@ export function HelpModal({ onClose }: HelpModalProps) {
 
         <div className="modal-body">
           <div className="help-step">
+            <span className="help-num">QR</span>
+            <div className="help-content">
+              <h4>Stanza condivisa e Capotribù</h4>
+              <p>
+                Scansionate il QR code per entrare col vostro nickname. Il primo che entra diventa il <strong>Capotribù</strong>, sceglie le parole di base e avvia la partita. Se perde la connessione, il ruolo passa automaticamente al giocatore successivo!
+              </p>
+            </div>
+          </div>
+
+          <div className="help-step">
             <span className="help-num">0</span>
             <div className="help-content">
               <h4>Generazione 0 · Le fondamenta</h4>

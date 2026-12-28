@@ -1,5 +1,7 @@
 export type GameMode = 'base' | 'expert';
 
+export type GamePhase = 'lobby' | 'playing';
+
 export type SortMode = 'pronunciation' | 'meaning' | 'newest' | 'generation';
 
 export type SyncStatus = 'offline' | 'connecting' | 'live' | 'syncing' | 'error';
@@ -11,6 +13,14 @@ export type WordCategory =
   | 'militare'
   | 'scienza'
   | 'meraviglia';
+
+export interface PlayerEntry {
+  id: string;
+  gameId: string;
+  clientId: string;
+  nickname: string;
+  joinedAt: number;
+}
 
 export interface WordEntry {
   id: string;
@@ -36,7 +46,11 @@ export interface GameState {
   roomCode?: string;
   tribeName: string;
   mode: GameMode;
+  phase: GamePhase;
+  leaderClientId?: string;
+  currentTurnClientId?: string;
   currentGeneration: number;
+  players: PlayerEntry[];
   words: WordEntry[];
   startedAt: number;
   updatedAt: number;

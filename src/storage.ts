@@ -3,7 +3,37 @@ import { GameMode, GameState, SavedRoomSummary, WordEntry } from './types';
 import { createId } from './utils';
 
 const RECENT_ROOMS_KEY = 'creolingo-companion:recent-rooms:v1';
+const CLIENT_ID_KEY = 'creolingo-companion:client-id:v1';
+const LAST_NICKNAME_KEY = 'creolingo-companion:last-nickname:v1';
 const MAX_RECENT_ROOMS = 8;
+
+export function getOrCreateClientId(): string {
+  try {
+    const existing = localStorage.getItem(CLIENT_ID_KEY);
+    if (existing && existing.trim()) return existing.trim();
+    const created = createId();
+    localStorage.setItem(CLIENT_ID_KEY, created);
+    return created;
+  } catch {
+    return createId();
+  }
+}
+
+export function loadLastNickname(): string {
+  try {
+    return localStorage.getItem(LAST_NICKNAME_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveLastNickname(nickname: string): void {
+  try {
+    localStorage.setItem(LAST_NICKNAME_KEY, nickname.trim().slice(0, 24));
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export function loadSavedGame(): GameState | null {
   try {
@@ -71,10 +101,20 @@ export function sanitizeGameState(input: unknown): GameState | null {
         ? obj.tribeName.trim()
         : 'Tribù senza nome',
     mode,
+    phase: obj.phase === 'lobby' ? 'lobby' : 'playing',
+    leaderClientId:
+      typeof obj.leaderClientId === 'string' && obj.leaderClientId.trim()
+        ? obj.leaderClientId.trim()
+        : undefined,
+    currentTurnClientId:
+      typeof obj.currentTurnClientId === 'string' && obj.currentTurnClientId.trim()
+        ? obj.currentTurnClientId.trim()
+        : undefined,
     currentGeneration:
       typeof obj.currentGeneration === 'number' && obj.currentGeneration >= 0
         ? Math.min(Math.floor(obj.currentGeneration), mode === 'expert' ? 5 : 3)
         : 0,
+    players: Array.isArray(obj.players) ? obj.players : [],
     words,
     startedAt: typeof obj.startedAt === 'number' ? obj.startedAt : now,
     updatedAt: typeof obj.updatedAt === 'number' ? obj.updatedAt : now,

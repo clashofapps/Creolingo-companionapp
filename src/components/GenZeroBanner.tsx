@@ -7,12 +7,18 @@ interface GenZeroBannerProps {
   words: WordEntry[];
   onQuickAddMeaning: (meaning: string) => void;
   onAdvanceGeneration: () => void;
+  actionLabel?: string;
+  alwaysShowAction?: boolean;
+  hideAction?: boolean;
 }
 
 export function GenZeroBanner({
   words,
   onQuickAddMeaning,
   onAdvanceGeneration,
+  actionLabel = 'Passa a Gen 1',
+  alwaysShowAction = false,
+  hideAction = false,
 }: GenZeroBannerProps) {
   const genZeroCount = words.filter((w) => w.generation === 0).length;
   const pct = Math.min(100, Math.round((genZeroCount / GEN_ZERO_TARGET) * 100));
@@ -38,13 +44,13 @@ export function GenZeroBanner({
           </p>
         </div>
 
-        {(allMandatoryDone || reachedTarget) && (
+        {!hideAction && (alwaysShowAction || allMandatoryDone || reachedTarget) && (
           <button
             type="button"
             className="btn btn-sage btn-sm"
             onClick={onAdvanceGeneration}
           >
-            Passa a Gen 1
+            {actionLabel}
             <ArrowRight size={15} />
           </button>
         )}

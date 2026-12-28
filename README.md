@@ -5,7 +5,9 @@ Una web app leggera e pensata per il tavolo da gioco per accompagnare le partite
 ## Funzionalità
 
 - **Start partita rapido**: scegli nome della tribù (o genera un nome casuale) e modalità **Base (Gen 0–3)** oppure **Esperto (Gen 0–5)**.
-- **Stanze condivise in tempo reale (Supabase)**: ogni nuova partita genera un codice stanza di 6 caratteri (e un link `?room=CODICE`) per far entrare gli altri giocatori dal telefono e vedere/aggiungere parole in tempo reale.
+- **Lobby con QR code e nickname**: ogni nuova stanza mostra un codice QR scansionabile dagli smartphone. I giocatori entrano col proprio nickname e restano visibili in tempo reale con stato online/offline.
+- **Capotribù automatico con failover**: il primo giocatore che scansiona il QR diventa il **Capotribù**, sceglie le parole della Generazione 0 dal proprio telefono e avvia la partita. Se perde la connessione (o esce), il ruolo passa automaticamente al giocatore successivo online con avviso su tutti gli schermi.
+- **Gestione turni ed ere (carte offline)**: durante la partita l'app indica a chi tocca pescare la carta e l'era/generazione corrente; scegliete liberamente il mazzo fisico e aggiungete parole in caso di vittoria o bonus (anche con **Salva e passa turno**).
 - **Stanze recenti e fallback locale**: tutto resta comunque salvato in locale nel browser (`localStorage`), con elenco delle stanze recenti e possibilità di caricare online in un clic una partita iniziata offline.
 - **Setup Generazione 0**: avanzamento `x / 18` parole di base e scorciatoie rapide per le 4 parole obbligatorie (**Sì, No, Io, Sapere**).
 - **Dizionario vivo**: aggiungi parole al volo mentre giocate, con avviso automatico se inventate una pronuncia già esistente, categoria opzionale e note (accento, gesto, etimologia).

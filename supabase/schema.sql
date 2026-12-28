@@ -9,12 +9,31 @@ create table if not exists public.games (
   room_code text not null unique check (room_code ~ '^[A-Z2-9]{6}$'),
   tribe_name text not null check (char_length(trim(tribe_name)) between 1 and 60),
   mode text not null default 'base' check (mode in ('base', 'expert')),
+  phase text not null default 'lobby' check (phase in ('lobby', 'playing')),
+  leader_client_id text check (leader_client_id is null or char_length(trim(leader_client_id)) between 1 and 80),
+  current_turn_client_id text check (current_turn_client_id is null or char_length(trim(current_turn_client_id)) between 1 and 80),
   current_generation integer not null default 0 check (current_generation between 0 and 5),
   started_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
 
--- 2. Tabella parole del dizionario condiviso
+-- 2. Tabella giocatori della stanza (ordine di ingresso + nickname)
+create table if not exists public.players (
+  id uuid primary key default gen_random_uuid(),
+  game_id uuid not null references public.games(id) on delete cascade,
+  client_id text not null check (char_length(trim(client_id)) between 1 and 80),
+  nickname text not null check (char_length(trim(nickname)) between 1 and 24),
+  joined_at timestamptz not null default now(),
+  unique (game_id, client_id)
+);
+
+create index if not exists idx_players_game_id_joined_at
+  on public.players (game_id, joined_at);
+
+-- Replica identity completa per eventi DELETE affidabili in Realtime
+alter table public.players replica identity full;
+
+-- 3. Tabella parole del dizionario condiviso
 create table if not exists public.words (
   id uuid primary key default gen_random_uuid(),
   game_id uuid not null references public.games(id) on delete cascade,
@@ -37,7 +56,7 @@ create index if not exists idx_words_game_id_created_at
 -- Replica identity completa su words per ricevere game_id anche sugli eventi DELETE in Realtime
 alter table public.words replica identity full;
 
--- 3. Trigger automatici per updated_at
+-- 4. Trigger automatici per updated_at
 create or replace function public.set_updated_at()
 returns trigger
 language plpgsql
@@ -77,12 +96,14 @@ create trigger trg_words_touch_game
   after insert or update or delete on public.words
   for each row execute function public.touch_parent_game();
 
--- 4. Row Level Security (stanze collaborative via codice stanza, senza login)
+-- 5. Row Level Security (stanze collaborative via codice stanza, senza login)
 alter table public.games enable row level security;
+alter table public.players enable row level security;
 alter table public.words enable row level security;
 
 grant usage on schema public to anon, authenticated;
 grant select, insert, update on public.games to anon, authenticated;
+grant select, insert, update, delete on public.players to anon, authenticated;
 grant select, insert, update, delete on public.words to anon, authenticated;
 
 drop policy if exists "games_select_public" on public.games;
@@ -103,6 +124,37 @@ create policy "games_update_public"
   to anon, authenticated
   using (true)
   with check (char_length(trim(tribe_name)) between 1 and 60);
+
+drop policy if exists "players_select_public" on public.players;
+create policy "players_select_public"
+  on public.players for select
+  to anon, authenticated
+  using (true);
+
+drop policy if exists "players_insert_public" on public.players;
+create policy "players_insert_public"
+  on public.players for insert
+  to anon, authenticated
+  with check (
+    char_length(trim(client_id)) between 1 and 80
+    and char_length(trim(nickname)) between 1 and 24
+  );
+
+drop policy if exists "players_update_public" on public.players;
+create policy "players_update_public"
+  on public.players for update
+  to anon, authenticated
+  using (true)
+  with check (
+    char_length(trim(client_id)) between 1 and 80
+    and char_length(trim(nickname)) between 1 and 24
+  );
+
+drop policy if exists "players_delete_public" on public.players;
+create policy "players_delete_public"
+  on public.players for delete
+  to anon, authenticated
+  using (true);
 
 drop policy if exists "words_select_public" on public.words;
 create policy "words_select_public"
@@ -135,7 +187,7 @@ create policy "words_delete_public"
   to anon, authenticated
   using (true);
 
--- 5. Pubblicazione Realtime per sincronizzare i telefoni al tavolo
+-- 6. Pubblicazione Realtime per sincronizzare i telefoni al tavolo
 do $$
 begin
   if not exists (
@@ -145,6 +197,15 @@ begin
       and tablename = 'games'
   ) then
     alter publication supabase_realtime add table public.games;
+  end if;
+
+  if not exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime'
+      and schemaname = 'public'
+      and tablename = 'players'
+  ) then
+    alter publication supabase_realtime add table public.players;
   end if;
 
   if not exists (

@@ -4,13 +4,13 @@ import {
   Copy,
   Download,
   Home,
-  Link2,
   Loader2,
   RotateCcw,
   Upload,
   X,
 } from 'lucide-react';
 import { GameState, SyncStatus } from '../types';
+import { QrCodeCard } from './QrCodeCard';
 
 interface DataModalProps {
   game: GameState;
@@ -82,11 +82,7 @@ export function DataModal({
         <div className="modal-body">
           {game.roomCode ? (
             <div className="room-share-box">
-              <div className="room-share-top">
-                <div>
-                  <span className="room-share-eyebrow">Codice stanza condivisa</span>
-                  <div className="room-share-code">{game.roomCode}</div>
-                </div>
+              <div className="room-share-top" style={{ justifyContent: 'flex-end' }}>
                 <span className={`sync-pill sync-pill-${syncStatus}`}>
                   <span className="sync-dot" />
                   {syncStatus === 'live'
@@ -98,27 +94,12 @@ export function DataModal({
                     : 'Riconnessione'}
                 </span>
               </div>
-              <p className="room-share-desc">
-                Condividi il link o il codice con gli altri giocatori: ogni nuova parola apparirà subito su tutti i telefoni.
-              </p>
-              <div className="room-share-actions">
-                <button
-                  type="button"
-                  className="btn btn-sage btn-sm"
-                  onClick={onCopyRoomLink}
-                >
-                  <Link2 size={15} />
-                  Copia link stanza
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={onCopyRoomCode}
-                >
-                  <Copy size={15} />
-                  Copia codice
-                </button>
-              </div>
+              <QrCodeCard
+                roomCode={game.roomCode}
+                compact
+                onCopyCode={onCopyRoomCode}
+                onCopyLink={onCopyRoomLink}
+              />
             </div>
           ) : (
             cloudEnabled && (

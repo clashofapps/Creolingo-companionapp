@@ -2,6 +2,7 @@ import {
   BookOpen,
   ChevronLeft,
   ChevronRight,
+  Crown,
   Download,
   HelpCircle,
   Plus,
@@ -13,6 +14,8 @@ import { GameState, SyncStatus } from '../types';
 interface GameHeaderProps {
   game: GameState;
   syncStatus: SyncStatus;
+  isLeader: boolean;
+  showAddButton: boolean;
   onChangeGeneration: (nextGen: number) => void;
   onOpenAdd: () => void;
   onOpenData: () => void;
@@ -32,6 +35,8 @@ function getSyncLabel(status: SyncStatus, roomCode?: string): string {
 export function GameHeader({
   game,
   syncStatus,
+  isLeader,
+  showAddButton,
   onChangeGeneration,
   onOpenAdd,
   onOpenData,
@@ -67,13 +72,19 @@ export function GameHeader({
                 onClick={onOpenData}
                 title={
                   game.roomCode
-                    ? 'Apri codice stanza e condivisione'
+                    ? 'Apri QR code, stanza e condivisione'
                     : 'Partita salvata solo in locale — clicca per condividere online'
                 }
               >
                 <span className="sync-dot" />
                 {syncLabel}
               </button>
+              {isLeader && (
+                <span className="badge badge-leader" title="Sei il Capotribù">
+                  <Crown size={11} />
+                  Capotribù
+                </span>
+              )}
             </div>
           </div>
         </div>
@@ -105,14 +116,16 @@ export function GameHeader({
         </div>
 
         <div className="header-actions">
-          <button
-            type="button"
-            className="btn btn-primary btn-sm desktop-only"
-            onClick={onOpenAdd}
-          >
-            <Plus size={16} />
-            Nuova parola
-          </button>
+          {showAddButton && (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm desktop-only"
+              onClick={onOpenAdd}
+            >
+              <Plus size={16} />
+              Nuova parola
+            </button>
+          )}
           <button
             type="button"
             className="icon-btn"

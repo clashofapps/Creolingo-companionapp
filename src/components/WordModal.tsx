@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Check, Plus, X } from 'lucide-react';
+import { AlertTriangle, ArrowRight, Check, Plus, X } from 'lucide-react';
 import { CATEGORY_META, CATEGORY_OPTIONS, getMaxGeneration } from '../constants';
 import { GameMode, WordCategory, WordEntry } from '../types';
 import { findDuplicatePronunciation, isMandatoryMeaning } from '../utils';
@@ -10,6 +10,7 @@ interface WordModalProps {
   existingWords: WordEntry[];
   editingWord?: WordEntry | null;
   initialMeaning?: string;
+  canSaveAndAdvanceTurn?: boolean;
   onSave: (
     data: {
       pronunciation: string;
@@ -19,7 +20,7 @@ interface WordModalProps {
       note?: string;
       isCore?: boolean;
     },
-    keepOpen: boolean
+    options: { keepOpen?: boolean; advanceTurn?: boolean }
   ) => void;
   onClose: () => void;
 }
@@ -30,6 +31,7 @@ export function WordModal({
   existingWords,
   editingWord,
   initialMeaning,
+  canSaveAndAdvanceTurn = false,
   onSave,
   onClose,
 }: WordModalProps) {
@@ -61,7 +63,7 @@ export function WordModal({
     editingWord?.id
   );
 
-  const submitWord = (keepOpen: boolean) => {
+  const submitWord = (options: { keepOpen?: boolean; advanceTurn?: boolean } = {}) => {
     const cleanPron = pronunciation.trim();
     const cleanMeaning = meaning.trim();
 
@@ -84,10 +86,10 @@ export function WordModal({
         note: note.trim() || undefined,
         isCore: editingWord?.isCore || (generation === 0 && isMandatoryMeaning(cleanMeaning)),
       },
-      keepOpen
+      options
     );
 
-    if (keepOpen) {
+    if (options.keepOpen) {
       setPronunciation('');
       setMeaning('');
       setNote('');
@@ -99,7 +101,7 @@ export function WordModal({
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
-    submitWord(false);
+    submitWord();
   };
 
   return (
@@ -249,10 +251,20 @@ export function WordModal({
               <button
                 type="button"
                 className="btn btn-secondary"
-                onClick={() => submitWord(true)}
+                onClick={() => submitWord({ keepOpen: true })}
               >
                 <Plus size={16} />
                 Salva e aggiungi altra
+              </button>
+            )}
+            {!editingWord && canSaveAndAdvanceTurn && (
+              <button
+                type="button"
+                className="btn btn-sage"
+                onClick={() => submitWord({ advanceTurn: true })}
+              >
+                Salva e passa turno
+                <ArrowRight size={16} />
               </button>
             )}
             <button type="submit" className="btn btn-primary">
