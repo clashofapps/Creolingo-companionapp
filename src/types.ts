@@ -1,0 +1,46 @@
+export type GameMode = 'base' | 'expert';
+
+export type SortMode = 'pronunciation' | 'meaning' | 'newest' | 'generation';
+
+export type WordCategory =
+  | 'base'
+  | 'quotidiano'
+  | 'concetto'
+  | 'militare'
+  | 'scienza'
+  | 'meraviglia';
+
+export interface WordEntry {
+  id: string;
+  /** Parola inventata (pronuncia nella nuova lingua) */
+  pronunciation: string;
+  /** Significato in italiano */
+  meaning: string;
+  /** Generazione in cui è stata introdotta (0 = Generazione 0) */
+  generation: number;
+  /** Categoria opzionale (es. segnali sviluppo in modalità Esperto) */
+  category?: WordCategory;
+  /** Nota opzionale (accento, etimologia, gesto associato) */
+  note?: string;
+  /** True se fa parte delle 4 parole obbligatorie della Generazione 0 */
+  isCore?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface GameState {
+  id: string;
+  tribeName: string;
+  mode: GameMode;
+  currentGeneration: number;
+  words: WordEntry[];
+  startedAt: number;
+  updatedAt: number;
+}
+
+export interface GenerationInfo {
+  number: number;
+  shortLabel: string;
+  title: string;
+  subtitle: string;
+}
