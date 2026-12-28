@@ -84,6 +84,8 @@ export default function App() {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const pendingWritesRef = useRef(0);
   const autoJoinAttemptedRef = useRef(false);
+  const initialUrlRoomRef = useRef<string | null>(getRoomCodeFromUrl());
+  const hasLeftInitialRoomRef = useRef(false);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -121,11 +123,12 @@ export default function App() {
     };
   }, []);
 
-  // Sync URL query param (?room=XXXXXX) with active screen
+  // Sync URL query param (?room=XXXXXX) with active screen without wiping initial share link
   useEffect(() => {
     if (screen === 'game' && game?.roomCode) {
+      hasLeftInitialRoomRef.current = true;
       setRoomCodeInUrl(game.roomCode);
-    } else if (screen === 'start') {
+    } else if (screen === 'start' && (hasLeftInitialRoomRef.current || !initialUrlRoomRef.current)) {
       setRoomCodeInUrl(null);
     }
   }, [screen, game?.roomCode]);
@@ -167,7 +170,7 @@ export default function App() {
   useEffect(() => {
     if (autoJoinAttemptedRef.current || !isSupabaseConfigured) return;
     autoJoinAttemptedRef.current = true;
-    const urlRoomCode = getRoomCodeFromUrl();
+    const urlRoomCode = initialUrlRoomRef.current;
     if (urlRoomCode) {
       void joinCloudRoom(urlRoomCode, true);
     }

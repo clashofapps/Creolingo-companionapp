@@ -1476,13 +1476,16 @@ kbd {
 }
 
 .sync-pill {
-  cursor: pointer;
   padding: 1px 8px;
   font-size: 0.7rem;
   transition: border-color 0.15s ease, background-color 0.15s ease;
 }
 
-.sync-pill:hover {
+button.sync-pill {
+  cursor: pointer;
+}
+
+button.sync-pill:hover {
   border-color: var(--border-strong);
 }
 
