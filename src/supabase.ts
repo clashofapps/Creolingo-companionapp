@@ -307,11 +307,28 @@ export async function fetchCloudGameByCode(roomCode: string): Promise<GameState 
   );
 }
 
+export interface JoinPlayerResult {
+  player: PlayerEntry;
+  reclaimed: boolean;
+  position: number;
+  oldClientId?: string;
+}
+
+export class NicknameOnlineError extends Error {
+  constructor(nickname: string) {
+    super(
+      `Il nickname «${nickname}» è già online in questa stanza. Se sei un nuovo giocatore, scegline uno diverso.`
+    );
+    this.name = 'NicknameOnlineError';
+  }
+}
+
 export async function joinCloudPlayer(
   gameId: string,
   clientId: string,
-  nickname: string
-): Promise<PlayerEntry> {
+  nickname: string,
+  onlineClientIds: Set<string> = new Set()
+): Promise<JoinPlayerResult> {
   if (!supabase) {
     throw new Error('Supabase non configurato');
   }
@@ -320,34 +337,120 @@ export async function joinCloudPlayer(
     throw new Error('Inserisci un nickname valido');
   }
 
-  // Check if already joined so we preserve original joined_at (turn & leader order!)
-  const { data: existing, error: existingError } = await supabase
+  const { data: allRows, error: fetchError } = await supabase
     .from('players')
     .select('*')
     .eq('game_id', gameId)
-    .eq('client_id', clientId)
-    .maybeSingle<DbPlayerRow>();
+    .order('joined_at', { ascending: true });
 
-  if (existingError) {
-    throw existingError;
+  if (fetchError) {
+    throw fetchError;
   }
 
-  if (existing) {
-    if (existing.nickname === cleanNick) {
-      return mapDbPlayer(existing);
+  const rows = (allRows ?? []) as DbPlayerRow[];
+  const normalizedTarget = cleanNick.toLocaleLowerCase('it');
+  const nickIdx = rows.findIndex(
+    (r) => r.nickname.trim().toLocaleLowerCase('it') === normalizedTarget
+  );
+  const selfIdx = rows.findIndex((r) => r.client_id === clientId);
+
+  // Caso 1: esiste già un giocatore con lo stesso nickname
+  if (nickIdx !== -1) {
+    const existing = rows[nickIdx];
+
+    if (existing.client_id === clientId) {
+      if (existing.nickname === cleanNick) {
+        return {
+          player: mapDbPlayer(existing),
+          reclaimed: false,
+          position: nickIdx + 1,
+        };
+      }
+      const { data: updated, error: updateError } = await supabase
+        .from('players')
+        .update({ nickname: cleanNick })
+        .eq('id', existing.id)
+        .select('*')
+        .single<DbPlayerRow>();
+      if (updateError || !updated) {
+        throw updateError ?? new Error('Impossibile aggiornare il nickname');
+      }
+      return {
+        player: mapDbPlayer(updated),
+        reclaimed: false,
+        position: nickIdx + 1,
+      };
     }
+
+    // Evita di sottrarre il posto a un giocatore attualmente online con quel nickname
+    if (onlineClientIds.has(existing.client_id)) {
+      throw new NicknameOnlineError(existing.nickname);
+    }
+
+    // Reclaim del posto precedente (mantiene joined_at e posizione in ordine turni!)
+    const oldClientId = existing.client_id;
+    if (selfIdx !== -1 && rows[selfIdx].id !== existing.id) {
+      await supabase.from('players').delete().eq('id', rows[selfIdx].id);
+    }
+
+    const { data: reclaimedRow, error: reclaimError } = await supabase
+      .from('players')
+      .update({ client_id: clientId, nickname: existing.nickname })
+      .eq('id', existing.id)
+      .select('*')
+      .single<DbPlayerRow>();
+
+    if (reclaimError || !reclaimedRow) {
+      throw reclaimError ?? new Error('Impossibile riprendere il posto');
+    }
+
+    // Aggiorna eventuali riferimenti al vecchio client_id su turno / leader
+    const { data: gameRow } = await supabase
+      .from('games')
+      .select('leader_client_id, current_turn_client_id')
+      .eq('id', gameId)
+      .maybeSingle<{ leader_client_id: string | null; current_turn_client_id: string | null }>();
+
+    if (gameRow) {
+      const patch: Record<string, string> = {};
+      if (gameRow.current_turn_client_id === oldClientId) {
+        patch.current_turn_client_id = clientId;
+      }
+      if (gameRow.leader_client_id === oldClientId) {
+        patch.leader_client_id = clientId;
+      }
+      if (Object.keys(patch).length > 0) {
+        await supabase.from('games').update(patch).eq('id', gameId);
+      }
+    }
+
+    return {
+      player: mapDbPlayer(reclaimedRow),
+      reclaimed: true,
+      position: nickIdx + 1,
+      oldClientId,
+    };
+  }
+
+  // Caso 2: questo dispositivo ha già una riga con un nickname diverso -> rinomina
+  if (selfIdx !== -1) {
     const { data: updated, error: updateError } = await supabase
       .from('players')
       .update({ nickname: cleanNick })
-      .eq('id', existing.id)
+      .eq('id', rows[selfIdx].id)
       .select('*')
       .single<DbPlayerRow>();
     if (updateError || !updated) {
       throw updateError ?? new Error('Impossibile aggiornare il nickname');
     }
-    return mapDbPlayer(updated);
+    return {
+      player: mapDbPlayer(updated),
+      reclaimed: false,
+      position: selfIdx + 1,
+    };
   }
 
+  // Caso 3: nuovo giocatore -> inserito con joined_at = now() (diventa l'ultimo!)
   const { data: inserted, error: insertError } = await supabase
     .from('players')
     .insert({
@@ -361,7 +464,11 @@ export async function joinCloudPlayer(
   if (insertError || !inserted) {
     throw insertError ?? new Error('Impossibile entrare nella stanza');
   }
-  return mapDbPlayer(inserted);
+  return {
+    player: mapDbPlayer(inserted),
+    reclaimed: false,
+    position: rows.length + 1,
+  };
 }
 
 export async function leaveCloudPlayer(gameId: string, clientId: string): Promise<void> {

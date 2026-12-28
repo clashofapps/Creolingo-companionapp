@@ -7,6 +7,7 @@ import { GenZeroBanner } from './components/GenZeroBanner';
 import { HelpModal } from './components/HelpModal';
 import { JoinRoomModal } from './components/JoinRoomModal';
 import { LobbyView } from './components/LobbyView';
+import { QrCodeCard } from './components/QrCodeCard';
 import { StartScreen } from './components/StartScreen';
 import { TurnCard } from './components/TurnCard';
 import { WordDetailModal } from './components/WordDetailModal';
@@ -34,6 +35,7 @@ import {
   isSupabaseConfigured,
   joinCloudPlayer,
   leaveCloudPlayer,
+  NicknameOnlineError,
   RealtimeSubscriptionHandle,
   setRoomCodeInUrl,
   sortPlayers,
@@ -71,13 +73,10 @@ function mergeWord(words: WordEntry[], incoming: WordEntry): WordEntry[] {
 }
 
 function mergePlayer(players: PlayerEntry[], incoming: PlayerEntry): PlayerEntry[] {
-  const idx = players.findIndex(
-    (p) => p.id === incoming.id || p.clientId === incoming.clientId
+  const withoutConflicts = players.filter(
+    (p) => p.id !== incoming.id && p.clientId !== incoming.clientId
   );
-  if (idx === -1) return sortPlayers([...players, incoming]);
-  const next = [...players];
-  next[idx] = incoming;
-  return sortPlayers(next);
+  return sortPlayers([...withoutConflicts, incoming]);
 }
 
 function getNextTurnClientId(
@@ -106,6 +105,7 @@ export default function App() {
 
   const [isCloudBusy, setIsCloudBusy] = useState(false);
   const [joinError, setJoinError] = useState('');
+  const [joinModalError, setJoinModalError] = useState('');
   const [joinModalOpen, setJoinModalOpen] = useState(false);
   const [leaderAlert, setLeaderAlert] = useState<string | null>(null);
 
@@ -539,17 +539,36 @@ export default function App() {
   const handleJoinAsPlayer = async (nickname: string) => {
     if (!game?.roomCode || !isSupabaseConfigured) return;
     setIsCloudBusy(true);
+    setJoinModalError('');
     try {
-      const player = await joinCloudPlayer(game.id, myClientId, nickname);
+      const { player, reclaimed, position, oldClientId } = await joinCloudPlayer(
+        game.id,
+        myClientId,
+        nickname,
+        onlineClientIds
+      );
       saveLastNickname(player.nickname);
       const shouldClaimFirstLeader = !game.leaderClientId && game.players.length === 0;
 
       setGame((prev) => {
         if (!prev || prev.id !== game.id) return prev;
+        // Replace reclaimed row cleanly (and remove any stale row of mine)
+        const withoutMine = prev.players.filter(
+          (p) => p.id !== player.id && p.clientId !== player.clientId
+        );
+        const nextPlayers = sortPlayers([...withoutMine, player]);
         return {
           ...prev,
-          players: mergePlayer(prev.players, player),
-          leaderClientId: shouldClaimFirstLeader ? player.clientId : prev.leaderClientId,
+          players: nextPlayers,
+          currentTurnClientId:
+            reclaimed && oldClientId && prev.currentTurnClientId === oldClientId
+              ? player.clientId
+              : prev.currentTurnClientId,
+          leaderClientId: shouldClaimFirstLeader
+            ? player.clientId
+            : reclaimed && oldClientId && prev.leaderClientId === oldClientId
+            ? player.clientId
+            : prev.leaderClientId,
         };
       });
       setJoinModalOpen(false);
@@ -562,9 +581,18 @@ export default function App() {
           return;
         }
       }
-      showToast(`Sei entrato come ${player.nickname}`);
-    } catch {
-      showToast('Errore nell’ingresso alla stanza');
+      if (reclaimed) {
+        showToast(`Bentornato ${player.nickname}! Ripreso il posto #${position}`);
+      } else {
+        showToast(`Sei entrato come ${player.nickname} (#${position})`);
+      }
+    } catch (err) {
+      if (err instanceof NicknameOnlineError) {
+        setJoinModalError(err.message);
+      } else {
+        setJoinModalError('Errore nell’ingresso alla stanza. Riprova.');
+        showToast('Errore nell’ingresso alla stanza');
+      }
     } finally {
       setIsCloudBusy(false);
     }
@@ -1040,18 +1068,24 @@ export default function App() {
           />
         ) : (
           <>
-            {isCloudGame && game.players.length > 0 && (
+            {isCloudGame && (
               <TurnCard
                 game={game}
                 activePlayer={activeTurnPlayer}
                 leaderPlayer={leaderPlayer}
                 myClientId={myClientId}
+                isMember={Boolean(myPlayer)}
                 onlineClientIds={onlineClientIds}
                 canAdvanceTurn={canAdvanceTurn}
                 onAdvanceTurn={() => void handleAdvanceTurn()}
                 onSelectTurnPlayer={(id) => void handleSetTurnPlayer(id)}
                 onChangeGeneration={(g) => void handleChangeGeneration(g)}
                 onAddWord={() => setWordModalState({ open: true })}
+                onOpenJoinAsPlayer={() => {
+                  setJoinModalError('');
+                  setJoinModalOpen(true);
+                }}
+                onOpenQr={() => setDataModalOpen(true)}
               />
             )}
 
@@ -1238,6 +1272,40 @@ export default function App() {
                 ))}
               </div>
             )}
+
+            {isCloudGame && game.roomCode && (
+              <section
+                className="card playing-qr-footer"
+                aria-label="QR code per aggiungere nuovi giocatori"
+              >
+                <div className="lobby-section-head">
+                  <div className="lobby-section-title">
+                    <span>Vuoi aggiungerti o rientrare?</span>
+                  </div>
+                  {!myPlayer && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => {
+                        setJoinModalError('');
+                        setJoinModalOpen(true);
+                      }}
+                    >
+                      Partecipa da questo dispositivo
+                    </button>
+                  )}
+                </div>
+                <QrCodeCard
+                  roomCode={game.roomCode}
+                  compact
+                  onCopyCode={() => void handleCopyRoomCode()}
+                  onCopyLink={() => void handleCopyRoomLink()}
+                />
+                <p className="field-hint" style={{ margin: 0 }}>
+                  Usa lo stesso nickname se eri già in partita (riprendi il tuo posto) oppure uno nuovo per aggiungerti in fondo.
+                </p>
+              </section>
+            )}
           </>
         )}
       </main>
@@ -1258,11 +1326,18 @@ export default function App() {
         <JoinRoomModal
           tribeName={game.tribeName}
           roomCode={game.roomCode}
-          playerCount={game.players.length}
+          players={game.players}
+          onlineClientIds={onlineClientIds}
+          myClientId={myClientId}
           isBusy={isCloudBusy}
+          errorMessage={joinModalError}
           canClose
           onJoin={(nick) => void handleJoinAsPlayer(nick)}
-          onClose={() => setJoinModalOpen(false)}
+          onClearError={() => setJoinModalError('')}
+          onClose={() => {
+            setJoinModalError('');
+            setJoinModalOpen(false);
+          }}
         />
       )}
 

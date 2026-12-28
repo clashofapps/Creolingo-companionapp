@@ -1,4 +1,13 @@
-import { ArrowRight, ChevronLeft, ChevronRight, Crown, Plus, Sparkles } from 'lucide-react';
+import {
+  ArrowRight,
+  ChevronLeft,
+  ChevronRight,
+  Crown,
+  Plus,
+  QrCode,
+  Sparkles,
+  UserPlus,
+} from 'lucide-react';
 import { getGenerationInfo, getMaxGeneration } from '../constants';
 import { GameState, PlayerEntry } from '../types';
 
@@ -7,12 +16,15 @@ interface TurnCardProps {
   activePlayer: PlayerEntry | null;
   leaderPlayer: PlayerEntry | null;
   myClientId: string;
+  isMember: boolean;
   onlineClientIds: Set<string>;
   canAdvanceTurn: boolean;
   onAdvanceTurn: () => void;
   onSelectTurnPlayer: (clientId: string) => void;
   onChangeGeneration: (nextGen: number) => void;
   onAddWord: () => void;
+  onOpenJoinAsPlayer: () => void;
+  onOpenQr: () => void;
 }
 
 export function TurnCard({
@@ -20,20 +32,19 @@ export function TurnCard({
   activePlayer,
   leaderPlayer,
   myClientId,
+  isMember,
   onlineClientIds,
   canAdvanceTurn,
   onAdvanceTurn,
   onSelectTurnPlayer,
   onChangeGeneration,
   onAddWord,
+  onOpenJoinAsPlayer,
+  onOpenQr,
 }: TurnCardProps) {
   const genInfo = getGenerationInfo(game.currentGeneration);
   const maxGen = getMaxGeneration(game.mode);
   const isMyTurn = Boolean(activePlayer && activePlayer.clientId === myClientId);
-
-  if (game.players.length === 0) {
-    return null;
-  }
 
   return (
     <section
@@ -87,47 +98,64 @@ export function TurnCard({
         </div>
       </div>
 
-      <div className="turn-strip" role="group" aria-label="Ordine turni">
-        {game.players.map((player) => {
-          const isCurrent = activePlayer?.clientId === player.clientId;
-          const isCrown = leaderPlayer?.clientId === player.clientId;
-          const isOnline = onlineClientIds.has(player.clientId);
-          return (
-            <button
-              key={player.id}
-              type="button"
-              className={`turn-chip ${isCurrent ? 'active' : ''} ${
-                !isOnline ? 'is-offline' : ''
-              }`}
-              onClick={() => {
-                if (canAdvanceTurn) onSelectTurnPlayer(player.clientId);
-              }}
-              disabled={!canAdvanceTurn}
-              title={
-                canAdvanceTurn
-                  ? `Passa il turno a ${player.nickname}`
-                  : player.nickname
-              }
-            >
-              <span className={`presence-dot ${isOnline ? 'online' : 'offline'}`} />
-              <span>{player.nickname}</span>
-              {isCrown && <Crown size={12} className="turn-crown" />}
-            </button>
-          );
-        })}
-      </div>
+      {game.players.length > 0 && (
+        <div className="turn-strip" role="group" aria-label="Ordine turni">
+          {game.players.map((player) => {
+            const isCurrent = activePlayer?.clientId === player.clientId;
+            const isCrown = leaderPlayer?.clientId === player.clientId;
+            const isOnline = onlineClientIds.has(player.clientId);
+            return (
+              <button
+                key={player.id}
+                type="button"
+                className={`turn-chip ${isCurrent ? 'active' : ''} ${
+                  !isOnline ? 'is-offline' : ''
+                }`}
+                onClick={() => {
+                  if (canAdvanceTurn) onSelectTurnPlayer(player.clientId);
+                }}
+                disabled={!canAdvanceTurn}
+                title={
+                  canAdvanceTurn
+                    ? `Passa il turno a ${player.nickname}`
+                    : player.nickname
+                }
+              >
+                <span className={`presence-dot ${isOnline ? 'online' : 'offline'}`} />
+                <span>{player.nickname}</span>
+                {isCrown && <Crown size={12} className="turn-crown" />}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       <div className="turn-actions">
         <button type="button" className="btn btn-primary" onClick={onAddWord}>
           <Plus size={16} />
           Aggiungi parola (vinto / bonus)
         </button>
-        {canAdvanceTurn && (
+        {canAdvanceTurn && game.players.length > 0 && (
           <button type="button" className="btn btn-sage" onClick={onAdvanceTurn}>
             Prossimo turno
             <ArrowRight size={16} />
           </button>
         )}
+        {!isMember && (
+          <button type="button" className="btn btn-secondary" onClick={onOpenJoinAsPlayer}>
+            <UserPlus size={16} />
+            Partecipa
+          </button>
+        )}
+        <button
+          type="button"
+          className="btn btn-secondary"
+          onClick={onOpenQr}
+          title="Mostra QR code per aggiungere giocatori"
+        >
+          <QrCode size={16} />
+          QR stanza
+        </button>
       </div>
     </section>
   );

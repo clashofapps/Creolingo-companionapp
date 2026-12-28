@@ -2013,6 +2013,49 @@ button.sync-pill:hover {
   margin-top: 2px;
 }
 
+.reclaim-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.reclaim-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--sage);
+}
+
+.reclaim-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.reclaim-hint {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--sage);
+}
+
+.playing-qr-footer {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background: linear-gradient(135deg, #fffdf9 0%, #f6f1e6 100%);
+  border: 1.5px solid var(--border-strong);
+}
+
 /* ---------- Turn Card (Playing Phase) ---------- */
 
 .turn-card {
